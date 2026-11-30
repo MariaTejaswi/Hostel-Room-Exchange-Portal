@@ -525,6 +525,12 @@
     @apply inline-flex items-center justify-center gap-2 rounded-lg bg-transparent px-4 py-2.5 text-sm font-medium text-red-600 border border-red-200 shadow-sm transition-all hover:bg-red-50 hover:border-red-300 focus:outline-none focus:ring-2 focus:ring-red-400 disabled:opacity-50;
   }
 
+  .btn-sm {
+    padding: 0.4375rem 0.75rem;
+    font-size: 0.75rem;
+    line-height: 1rem;
+  }
+
   /* Badge styles */
   .badge-success {
     @apply inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 border border-emerald-200/60;
@@ -547,6 +553,116 @@
     background-color: #F4E7EA !important;
     color: var(--rl-maroon) !important;
     border-color: #E8C9D0 !important;
+  }
+
+  .badge-category-boys {
+    @apply inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-0.5 text-[10px] font-bold text-sky-800 border border-sky-200;
+  }
+
+  .badge-category-girls {
+    @apply inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-[10px] font-bold text-rose-800 border border-rose-200;
+  }
+
+  /* Hostel Detail Top-View Schematic Bed Workspace */
+  .bed-workspace-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+    gap: 0.5rem;
+  }
+
+  .bed-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 86px;
+    width: 100%;
+    min-width: 0;
+    padding: 0.5rem 0.375rem;
+    border-radius: 0.75rem;
+    border: 1.5px solid var(--rl-border);
+    background-color: #FFFFFF;
+    text-align: center;
+    transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  }
+
+  .bed-tile.state-available {
+    cursor: pointer;
+    border-color: #A7F3D0;
+    background-color: #ECFDF5;
+    color: #0F766E;
+  }
+
+  .bed-tile.state-available:hover,
+  .bed-tile.state-available:focus-visible {
+    outline: none;
+    border-color: var(--rl-maroon);
+    background-color: #FAF4EB;
+    box-shadow: 0 6px 14px rgba(112, 44, 59, 0.14);
+    transform: translateY(-1px);
+  }
+
+  .bed-tile.state-selected {
+    cursor: pointer;
+    border-color: var(--rl-maroon);
+    background-color: #FAF4EB;
+    color: var(--rl-maroon);
+    box-shadow: 0 0 0 2px rgba(112, 44, 59, 0.25);
+  }
+
+  .bed-tile.state-occupied {
+    cursor: default;
+    border-color: #CBD5E1;
+    background-color: #F8FAFC;
+    color: #64748B;
+  }
+
+  .bed-tile.state-maintenance {
+    cursor: not-allowed;
+    border-color: #FDE68A;
+    background-color: #FFFBEB;
+    color: #B45309;
+  }
+
+  .bed-tile.state-locked {
+    cursor: not-allowed;
+    border-color: #E2E8F0;
+    background-color: #F1F5F9;
+    color: #94A3B8;
+    opacity: 0.85;
+  }
+
+  .bed-graphic {
+    position: relative;
+    width: 34px;
+    height: 22px;
+    margin-bottom: 0.375rem;
+    border: 1.5px solid currentColor;
+    border-radius: 5px;
+    background-color: rgba(255, 255, 255, 0.8);
+  }
+
+  .bed-pillow {
+    position: absolute;
+    left: 3px;
+    top: 4px;
+    width: 7px;
+    height: 11px;
+    border-radius: 2px;
+    background-color: currentColor;
+    opacity: 0.45;
+  }
+
+  .bed-sheet-fold {
+    position: absolute;
+    right: 3px;
+    top: 2px;
+    bottom: 2px;
+    width: 17px;
+    border-left: 1.5px solid currentColor;
+    border-radius: 0 3px 3px 0;
+    background-color: currentColor;
+    opacity: 0.16;
   }
 
   .main-content .text-teal-700,

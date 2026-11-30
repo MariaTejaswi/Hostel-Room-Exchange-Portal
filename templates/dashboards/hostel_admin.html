@@ -176,10 +176,13 @@
                         <div>
                             <div class="relative h-36 w-full overflow-hidden bg-[#FAF4EB]">
                                 <img
-                                    src="{% static 'images/login/roomloop-campus.jpg' %}"
+                                    src="{% static 'images/login/roomloop-campus-mobile.webp' %}"
                                     alt="Boys Hostel"
+                                    width="480"
+                                    height="320"
                                     class="w-full h-full object-cover"
                                     loading="lazy"
+                                    decoding="async"
                                 >
                                 <div class="absolute top-2 left-2">
                                     <span class="badge-category-boys text-[10px] px-2 py-0.5 font-bold shadow-xs">Boys' Hostel</span>
@@ -207,10 +210,13 @@
                         <div>
                             <div class="relative h-36 w-full overflow-hidden bg-[#FAF4EB]">
                                 <img
-                                    src="{% static 'images/login/roomloop-campus.jpg' %}"
+                                    src="{% static 'images/login/roomloop-campus-mobile.webp' %}"
                                     alt="Girls Hostel"
+                                    width="480"
+                                    height="320"
                                     class="w-full h-full object-cover"
                                     loading="lazy"
+                                    decoding="async"
                                 >
                                 <div class="absolute top-2 left-2">
                                     <span class="badge-category-girls text-[10px] px-2 py-0.5 font-bold shadow-xs">Girls' Hostel</span>
@@ -262,13 +268,13 @@
                         <div class="w-8 h-8 rounded-lg bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4] flex items-center justify-center shrink-0 text-sm">
                             📅
                         </div>
-                        <div class="min-w-0">
+                        <div class="min-w-0 flex-1">
                             <div class="flex items-center justify-between gap-2">
                                 <span class="font-bold text-xs text-[#35251F]">Request validity</span>
-                                <span class="font-mono text-xs font-bold text-[#702C3B] bg-white border border-[#E8DED4] px-2 py-0.5 rounded">7 days</span>
+                                <span data-stat="request_validity_label" class="font-mono text-xs font-bold text-[#702C3B] bg-white border border-[#E8DED4] px-2 py-0.5 rounded whitespace-nowrap">{{ request_validity_label }}</span>
                             </div>
                             <p class="text-[11px] text-[#8A7B72] mt-0.5 leading-relaxed">
-                                Time window allowed for student/warden to respond.
+                                Time window allowed before an open exchange request expires.
                             </p>
                         </div>
                     </div>
@@ -278,14 +284,26 @@
                         <div class="w-8 h-8 rounded-lg bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4] flex items-center justify-center shrink-0 text-sm">
                             🔄
                         </div>
-                        <div class="min-w-0">
+                        <div class="min-w-0 flex-1">
                             <div class="flex items-center justify-between gap-2">
                                 <span class="font-bold text-xs text-[#35251F]">Cooling-off period</span>
-                                <span class="font-mono text-xs font-bold text-[#702C3B] bg-white border border-[#E8DED4] px-2 py-0.5 rounded">14 days</span>
+                                <span data-stat="cooling_off_label" class="font-mono text-xs font-bold text-[#702C3B] bg-white border border-[#E8DED4] px-2 py-0.5 rounded whitespace-nowrap">{{ cooling_off_label }}</span>
                             </div>
                             <p class="text-[11px] text-[#8A7B72] mt-0.5 leading-relaxed">
-                                Minimum time before a student can request another exchange.
+                                Minimum residency time before a student can request another exchange.
                             </p>
+                        </div>
+                    </div>
+
+                    <!-- Live Chain & Proposal Window Summary -->
+                    <div class="grid grid-cols-2 gap-2 text-[11px]">
+                        <div class="px-3 py-2 rounded-lg bg-[#FAF4EB]/40 border border-[#E8DED4] flex items-center justify-between gap-2">
+                            <span class="text-[#8A7B72] font-medium">Max chain</span>
+                            <span data-stat="max_cycle_length_label" class="font-mono font-bold text-[#35251F] whitespace-nowrap">{{ max_cycle_length_label }}</span>
+                        </div>
+                        <div class="px-3 py-2 rounded-lg bg-[#FAF4EB]/40 border border-[#E8DED4] flex items-center justify-between gap-2">
+                            <span class="text-[#8A7B72] font-medium">Acceptance</span>
+                            <span data-stat="proposal_window_label" class="font-mono font-bold text-[#35251F] whitespace-nowrap">{{ proposal_window_label }}</span>
                         </div>
                     </div>
                 </div>

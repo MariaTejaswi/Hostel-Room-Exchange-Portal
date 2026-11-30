@@ -4,10 +4,10 @@
 {% block breadcrumb_current %}{{ hostel.name }}{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+<div class="space-y-6 min-w-0 w-full">
   <!-- Header -->
   <div class="no-collision-header">
-    <div>
+    <div class="min-w-0 flex-1">
       <div class="flex items-center gap-2 mb-1 flex-wrap">
         <a
           href="{% url 'hostels:hostel_list' %}"
@@ -170,15 +170,10 @@
 
   <!-- Statistics Grid -->
   <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-    {% include 'components/stats_card.html' with title="Total Rooms"
-    value=hostel.total_rooms subtitle=hostel.total_floors|stringformat:"s"|add:"
-    Floors configured" %} {% include 'components/stats_card.html' with
-    title="Total Capacity" value=hostel.total_beds subtitle="Bed accommodations"
-    %} {% include 'components/stats_card.html' with title="Occupied Beds"
-    value=hostel.occupied_beds subtitle="Allocated residents"
-    progress_pct=hostel.occupancy_rate %} {% include
-    'components/stats_card.html' with title="Available Beds"
-    value=hostel.available_beds subtitle=hostel.occupancy_status_label %}
+    {% include 'components/stats_card.html' with title="Total Rooms" value=hostel.total_rooms subtitle=hostel.total_floors|stringformat:"s"|add:" Floors configured" %}
+    {% include 'components/stats_card.html' with title="Total Capacity" value=hostel.total_beds subtitle="Bed accommodations" %}
+    {% include 'components/stats_card.html' with title="Occupied Beds" value=hostel.occupied_beds subtitle="Allocated residents" progress_pct=hostel.occupancy_rate %}
+    {% include 'components/stats_card.html' with title="Available Beds" value=hostel.available_beds subtitle=hostel.occupancy_status_label %}
   </div>
 
   <!-- Restricted Inventory Selection Notice (for unverified students) -->
@@ -209,14 +204,12 @@
   </div>
   {% endif %}
 
-  <!-- Accommodation Selection Workspace: Main Grid + Docked Selection Summary -->
-  <div class="flex flex-col lg:flex-row items-start gap-6">
-    <!-- Main Inventory Area (Left Column) -->
-    <div class="flex-1 w-full space-y-5">
-      <!-- Block & Floor Selector Card -->
-      <div
-        class="card p-4 sm:p-5 bg-white border border-slate-200 rounded-xl space-y-4"
-      >
+  <!-- Accommodation Selection Workspace: Full-Width Preview Bar + Rooms Grid -->
+  <div class="space-y-5 min-w-0 w-full">
+    <!-- Block & Floor Selector Card -->
+    <div
+      class="card p-4 sm:p-5 bg-white border border-slate-200 rounded-xl space-y-4 min-w-0 overflow-hidden"
+    >
         <!-- Block Selector (if multiple blocks exist) -->
         {% if blocks|length > 1 %}
         <div
@@ -237,7 +230,7 @@
         <!-- Floor Navigation -->
         {% if floors %}
         <div>
-          <div class="flex items-center justify-between mb-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
             <span
               class="text-xs font-bold text-slate-800 uppercase tracking-wider"
               >Select Floor</span
@@ -250,7 +243,7 @@
               <select
                 id="floor-select-jump"
                 onchange="if (this.value) window.location.href = this.value;"
-                class="form-select text-[11px] py-1 px-2 w-36"
+                class="form-select text-[11px] py-1 px-2.5 w-44 sm:w-52 max-w-full"
               >
                 {% for floor in floors %}
                 <option
@@ -264,12 +257,12 @@
             </div>
           </div>
 
-          <!-- Horizontal Floor Pills -->
-          <div class="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+          <!-- Floor Pills -->
+          <div class="flex flex-wrap items-center gap-1.5 pb-1 text-xs">
             {% for floor in floors %}
             <a
               href="?{% if selected_block %}block={{ selected_block.id }}&{% endif %}floor={{ floor.id }}"
-              class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1 flex-shrink-0 transition-colors {% if selected_floor.id == floor.id %}bg-teal-700 text-white font-semibold{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}"
+              class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1 flex-shrink-0 whitespace-nowrap transition-colors {% if selected_floor.id == floor.id %}bg-teal-700 text-white font-semibold{% else %}bg-slate-100 text-slate-700 hover:bg-slate-200{% endif %}"
             >
               <span>{{ floor.floor_label|default:floor.floor_number }}</span>
             </a>
@@ -319,6 +312,59 @@
         {% endif %}
       </div>
 
+      <!-- Full-Width Live Selection Preview Bar -->
+      <div
+        id="selection-preview-bar"
+        class="card p-4 sm:px-5 sm:py-4 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden min-w-0 w-full"
+        role="region"
+        aria-live="polite"
+      >
+        <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div class="flex items-center justify-between gap-3 shrink-0">
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-full bg-teal-600 shrink-0"></span>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-800 whitespace-nowrap">Selection Preview</span>
+            </div>
+            <button
+              type="button"
+              onclick="clearSelectedBed()"
+              id="clear-selection-btn"
+              class="hidden lg:order-last text-[11px] font-semibold text-rose-700 hover:underline whitespace-nowrap"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div id="selection-empty-box" class="flex-1 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs text-slate-500">
+            <span class="font-medium text-slate-700">No Bed Selected</span>
+            <span class="text-[11px] text-slate-400">Click on any available green bed tile in the floor plan to inspect its allocation status.</span>
+          </div>
+
+          <div id="selection-active-box" class="hidden flex-1 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 min-w-0">
+            <div class="flex items-center gap-3 px-3 py-2 bg-teal-50/70 border border-teal-200 rounded-lg min-w-0">
+              <div class="min-w-0">
+                <span class="text-[10px] text-teal-800 font-semibold uppercase tracking-wider block">Selected Accommodation</span>
+                <span id="selected-bed-info" class="font-bold text-sm text-teal-950 block truncate">Room 101 • Bed A</span>
+              </div>
+              <span class="badge-brand text-[10px] whitespace-nowrap shrink-0">Verified Available</span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600">
+              <div><span class="text-slate-400">Hostel:</span> <span id="summary-hostel" class="font-semibold text-slate-800">{{ hostel.name }}</span></div>
+              {% if selected_block %}
+              <div><span class="text-slate-400">Block:</span> <span id="summary-block" class="font-semibold text-slate-800">{{ selected_block.name }}</span></div>
+              {% endif %}
+              <div><span class="text-slate-400">Floor:</span> <span id="summary-floor" class="font-semibold text-slate-800">{{ selected_floor.floor_label|default:"—" }}</span></div>
+              <div><span class="text-slate-400">Room:</span> <span id="summary-room" class="font-mono font-semibold text-slate-800">—</span></div>
+              <div><span class="text-slate-400">Bed:</span> <span id="summary-bed" class="font-mono font-bold text-teal-700">—</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="mt-2.5 pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+          <strong>Selection preview only.</strong> Final student allocations and room transfers are authorized by destination wardens according to university policy.
+        </p>
+      </div>
+
       <!-- Rooms and Bed Schematic Layout -->
       {% if selected_floor %}
       <div class="space-y-4">
@@ -334,35 +380,34 @@
           >
         </div>
 
-        <!-- Room Grid -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <!-- Room Grid (Full Width) -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 min-w-0">
           {% for rdata in rooms_data %}
           <div
-            class="card p-4 bg-white border border-slate-200 rounded-xl space-y-3"
+            class="card p-4 bg-white border border-slate-200 rounded-xl space-y-3 min-w-0"
           >
             <!-- Room Header -->
             <div
-              class="flex items-center justify-between pb-2 border-b border-slate-100"
+              class="flex items-start justify-between gap-2 pb-2 border-b border-slate-100"
             >
-              <div>
+              <div class="min-w-0">
                 <span class="text-sm font-bold text-slate-900 font-mono"
                   >Room {{ rdata.room.room_number }}</span
                 >
                 <span class="text-[10px] text-slate-500 block"
-                  >{{ rdata.room.get_room_type_display }} ({{ rdata.total_beds
-                  }} Bed{{ rdata.total_beds|pluralize }})</span
+                  >{{ rdata.room.get_room_type_display }} &middot; {{ rdata.room.occupancy_category|default:"Standard" }}</span
                 >
               </div>
-              <div>
+              <div class="shrink-0 whitespace-nowrap">
                 {% if rdata.available_beds > 0 %}
                 <span
-                  class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                  class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap"
                 >
                   {{ rdata.available_beds }}/{{ rdata.total_beds }} Available
                 </span>
                 {% else %}
                 <span
-                  class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200"
+                  class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap"
                 >
                   Fully Occupied
                 </span>
@@ -379,7 +424,13 @@
               <button
                 type="button"
                 id="bed-btn-{{ bed.id }}"
-                
+                onclick="selectBedFromEl(this)"
+                data-hostel-name="{{ hostel.name|escape }}"
+                data-block-name="{{ selected_block.name|default:''|escape }}"
+                data-floor-label="{{ selected_floor.floor_label|default:''|escape }}"
+                data-room-label="Room {{ rdata.room.room_number|escape }}"
+                data-bed-label="{{ bed.bed_label|escape }}"
+                data-bed-id="{{ bed.id }}"
                 class="bed-tile state-available"
                 tabindex="0"
                 aria-label="Select Bed {{ bed.bed_label }} in Room {{ rdata.room.room_number }}"
@@ -472,7 +523,7 @@
 
             <!-- Room Status Footer -->
             <div
-              class="pt-2 border-t border-slate-100 flex items-center justify-between text-[10px] text-slate-400"
+              class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400"
             >
               <span>Floor: {{ selected_floor.floor_label }}</span>
               <span
@@ -492,124 +543,6 @@
         No floors configured for this hostel.
       </p>
       {% endif %}
-    </div>
-
-    <!-- Docked Live Selection Summary (Right Column / Sticky Sidebar) -->
-    <div class="w-full lg:w-80 flex-shrink-0">
-      <!-- Bed Selection Preview Bar: Kept visible with id="selection-preview-bar" for test assertions -->
-      <div
-        id="selection-preview-bar"
-        class="card p-5 bg-white border border-slate-200 rounded-xl space-y-4 sticky top-20 shadow-xs"
-        role="region"
-        aria-live="polite"
-      >
-        <!-- Card Header -->
-        <div
-          class="flex items-center justify-between pb-3 border-b border-slate-100"
-        >
-          <div class="flex items-center gap-2">
-            <span class="w-2.5 h-2.5 rounded-full bg-teal-600"></span>
-            <span
-              class="text-xs font-bold uppercase tracking-wider text-slate-800"
-              >Selection Preview</span
-            >
-          </div>
-          <button
-            type="button"
-            onclick="clearSelectedBed()"
-            id="clear-selection-btn"
-            class="hidden text-[11px] font-medium text-slate-400 hover:text-red-600 transition-colors"
-          >
-            Clear
-          </button>
-        </div>
-
-        <!-- Bed Selection Details -->
-        <div id="selection-active-box" class="hidden space-y-3">
-          <div class="p-3 bg-teal-50/70 border border-teal-200 rounded-lg">
-            <span
-              class="text-[10px] text-teal-800 font-semibold uppercase tracking-wider block"
-              >Selected Accommodation</span
-            >
-            <span
-              id="selected-bed-info"
-              class="font-bold text-sm text-teal-950 block mt-0.5"
-              >Room 101 • Bed A</span
-            >
-            <span class="text-[11px] text-teal-700 mt-1 block"
-              >Status: Verified Available</span
-            >
-          </div>
-
-          <div class="space-y-1.5 text-xs text-slate-600">
-            <div class="flex justify-between py-1 border-b border-slate-100">
-              <span class="text-slate-500">Hostel:</span>
-              <span id="summary-hostel" class="font-medium text-slate-800"
-                >{{ hostel.name }}</span
-              >
-            </div>
-            {% if selected_block %}
-            <div class="flex justify-between py-1 border-b border-slate-100">
-              <span class="text-slate-500">Block:</span>
-              <span id="summary-block" class="font-medium text-slate-800"
-                >{{ selected_block.name }}</span
-              >
-            </div>
-            {% endif %}
-            <div class="flex justify-between py-1 border-b border-slate-100">
-              <span class="text-slate-500">Floor:</span>
-              <span id="summary-floor" class="font-medium text-slate-800"
-                >{{ selected_floor.floor_label|default:"—" }}</span
-              >
-            </div>
-            <div class="flex justify-between py-1 border-b border-slate-100">
-              <span class="text-slate-500">Room:</span>
-              <span
-                id="summary-room"
-                class="font-mono font-medium text-slate-800"
-                >—</span
-              >
-            </div>
-            <div class="flex justify-between py-1">
-              <span class="text-slate-500">Bed:</span>
-              <span id="summary-bed" class="font-mono font-bold text-teal-700"
-                >—</span
-              >
-            </div>
-          </div>
-
-          <div class="pt-2 text-[11px] text-slate-500 leading-relaxed">
-            <p>
-              <strong>Selection preview only.</strong> Final student allocations
-              and room transfers are authorized by destination wardens according
-              to university policy.
-            </p>
-          </div>
-        </div>
-
-        <!-- Empty Selection State in Dock -->
-        <div id="selection-empty-box" class="text-center py-6 space-y-2">
-          <svg
-            class="w-8 h-8 text-slate-300 mx-auto"
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke="currentColor"
-          >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="1.5"
-              d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
-            />
-          </svg>
-          <p class="text-xs font-medium text-slate-600">No Bed Selected</p>
-          <p class="text-[11px] text-slate-400 leading-normal max-w-xs mx-auto">
-            Click on any available green bed tile in the floor plan to inspect
-            its allocation status.
-          </p>
-        </div>
-      </div>
-    </div>
   </div>
 
   <!-- Assigned Wardens Section -->
@@ -640,7 +573,7 @@
             >{{ assignment.warden.email }}</span
           >
           {% if assignment.is_primary %}
-          <span class="badge-brand text-[9px] py-0.2 mt-0.5"
+          <span class="badge-brand text-[9px] py-0.5 mt-0.5"
             >Primary Warden</span
           >
           {% endif %}
@@ -658,6 +591,18 @@
 
 <script>
   let currentSelectedBedId = null;
+
+  function selectBedFromEl(el) {
+    if (!el || !el.dataset) return;
+    selectBed(
+      el.dataset.hostelName || "",
+      el.dataset.blockName || "",
+      el.dataset.floorLabel || "",
+      el.dataset.roomLabel || "",
+      el.dataset.bedLabel || "",
+      el.dataset.bedId || "",
+    );
+  }
 
   function selectBed(
     hostelName,
@@ -697,9 +642,12 @@
     const summaryRoom = document.getElementById("summary-room");
     const summaryBed = document.getElementById("summary-bed");
 
-    if (infoSpan) infoSpan.textContent = roomLabel + " • Bed " + bedLabel;
+    const cleanBed = String(bedLabel || "").trim();
+    const displayBed = /^bed\s+/i.test(cleanBed) ? cleanBed : ("Bed " + cleanBed);
+
+    if (infoSpan) infoSpan.textContent = roomLabel + " • " + displayBed;
     if (summaryRoom) summaryRoom.textContent = roomLabel;
-    if (summaryBed) summaryBed.textContent = "Bed " + bedLabel;
+    if (summaryBed) summaryBed.textContent = displayBed;
     if (summaryFloor) summaryFloor.textContent = floorLabel;
     if (summaryBlock && blockName) summaryBlock.textContent = blockName;
     if (summaryHostel) summaryHostel.textContent = hostelName;

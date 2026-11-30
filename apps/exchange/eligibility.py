@@ -84,38 +84,57 @@ REQUIRED_EXCHANGE_POLICY_KEYS = (
 )
 
 
+def get_configured_policy_values(institution, keys=REQUIRED_EXCHANGE_POLICY_KEYS) -> dict[str, any]:
+    """
+    Fetch explicitly configured active policy values for an institution in a single query.
+    Never fabricates defaults for missing keys.
+    """
+    if institution is None or not keys:
+        return {}
+    rows = (
+        PolicyRule.objects.filter(
+            institution=institution,
+            is_active=True,
+            key__in=keys,
+        )
+        .values_list("key", "value")
+    )
+    configured = {}
+    for key, val in rows:
+        if val is None:
+            continue
+        if isinstance(val, dict) and "value" in val:
+            val = val["value"]
+        configured[key] = val
+    return configured
+
+
 def get_configured_policy_value(institution, key: str) -> tuple[bool, any]:
     """
     Look up an explicitly configured policy rule for an institution.
     Returns (is_configured: bool, value: any).
     Never fabricates a default.
     """
-    if institution is None:
+    configured = get_configured_policy_values(institution, keys=(key,))
+    if key not in configured:
         return False, None
-    policy = (
-        PolicyRule.objects.filter(
-            institution=institution,
-            key=key,
-            is_active=True,
-        )
-        .only("value")
-        .first()
-    )
-    if policy is None or policy.value is None:
-        return False, None
-    val = policy.value
-    if isinstance(val, dict) and "value" in val:
-        val = val["value"]
-    return True, val
+    return True, configured[key]
 
 
-def get_request_expiry(*, institution, now=None):
+def get_request_expiry(*, institution, now=None, configured_policies=None):
     """Return the configured request expiry timestamp, or raise ValidationError if unconfigured."""
     now = now or timezone.now()
-    is_conf, val = get_configured_policy_value(
-        institution,
-        PolicyRule.Key.REQUEST_VALIDITY_DAYS,
-    )
+    if configured_policies is not None and PolicyRule.Key.REQUEST_VALIDITY_DAYS in configured_policies:
+        is_conf = True
+        val = configured_policies[PolicyRule.Key.REQUEST_VALIDITY_DAYS]
+    elif configured_policies is not None:
+        is_conf = False
+        val = None
+    else:
+        is_conf, val = get_configured_policy_value(
+            institution,
+            PolicyRule.Key.REQUEST_VALIDITY_DAYS,
+        )
     if not is_conf:
         raise ValidationError(
             "The request validity policy has not been configured by the Hostel Administrator."
@@ -138,6 +157,7 @@ def check_student_exchange_eligibility(
     preferences=None,
     status_adapter=None,
     today=None,
+    configured_policies=None,
 ) -> ExchangeEligibilityReport:
     """
     Evaluate student exchange eligibility against institutional policies and return
@@ -151,15 +171,14 @@ def check_student_exchange_eligibility(
     # 1. Institutional Policy Configuration Check
     institution = getattr(student, "institution", None)
     missing_policies = []
-    configured_policies = {}
     if institution:
+        if configured_policies is None:
+            configured_policies = get_configured_policy_values(institution, REQUIRED_EXCHANGE_POLICY_KEYS)
         for pkey in REQUIRED_EXCHANGE_POLICY_KEYS:
-            is_conf, val = get_configured_policy_value(institution, pkey)
-            if not is_conf:
+            if pkey not in configured_policies:
                 missing_policies.append(pkey)
-            else:
-                configured_policies[pkey] = val
     else:
+        configured_policies = {}
         missing_policies = list(REQUIRED_EXCHANGE_POLICY_KEYS)
 
     if missing_policies:
@@ -662,6 +681,7 @@ def validate_exchange_request_eligibility(
     preferences=None,
     status_adapter=None,
     today=None,
+    configured_policies=None,
 ):
     """
     Validate all request-entry policies and return the validated occupancy.
@@ -674,6 +694,7 @@ def validate_exchange_request_eligibility(
         preferences=preferences,
         status_adapter=status_adapter,
         today=today,
+        configured_policies=configured_policies,
     )
     if not report.is_eligible:
         raise ValidationError(report.reasons)

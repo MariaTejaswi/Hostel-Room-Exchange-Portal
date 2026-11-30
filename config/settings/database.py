@@ -154,6 +154,8 @@ def parse_postgresql_database_url(database_url, *, conn_max_age=60):
         "HOST": parsed.hostname,
         "PORT": port,
         "CONN_MAX_AGE": conn_max_age,
+        "CONN_HEALTH_CHECKS": True,
+        "DISABLE_SERVER_SIDE_CURSORS": is_neon_pooler,
         "OPTIONS": connection_options,
         "TEST": {
             "CHARSET": None,

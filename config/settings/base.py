@@ -75,6 +75,15 @@ ASGI_APPLICATION = "config.asgi.application"
 
 # Custom User Model
 AUTH_USER_MODEL = "accounts.User"
+AUTHENTICATION_BACKENDS = [
+    "apps.accounts.backends.RoomLoopModelBackend",
+]
+PASSWORD_HASHERS = [
+    "apps.accounts.hashers.RoomLoopPBKDF2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+    "django.contrib.auth.hashers.ScryptPasswordHasher",
+]
 
 # Database Configuration (PostgreSQL 16)
 # Preference logic:
@@ -104,6 +113,7 @@ else:
             "HOST": os.getenv("DB_HOST", "localhost"),
             "PORT": int(os.getenv("DB_PORT", 5432)),
             "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", 60)),
+            "CONN_HEALTH_CHECKS": True,
             "TEST": {
                 "CHARSET": None,
                 "COLLATION": None,
@@ -192,8 +202,13 @@ CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = False
-CELERY_BROKER_CONNECTION_MAX_RETRIES = 1
-CELERY_BROKER_CONNECTION_TIMEOUT = 1.0
+CELERY_BROKER_CONNECTION_MAX_RETRIES = 0
+CELERY_BROKER_CONNECTION_TIMEOUT = float(os.getenv("CELERY_BROKER_CONNECTION_TIMEOUT", "0.2"))
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "socket_connect_timeout": 0.2,
+    "socket_timeout": 0.2,
+    "retry_on_timeout": False,
+}
 CELERY_TASK_PUBLISH_RETRY = False
 CELERY_BEAT_SCHEDULE = {
     "expire-exchange-requests-every-hour": {

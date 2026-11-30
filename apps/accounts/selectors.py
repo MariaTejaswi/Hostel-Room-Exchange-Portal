@@ -132,16 +132,26 @@ def get_pending_eligibility_students_queryset(
     return qs
 
 
-def get_pending_eligibility_count(institution) -> int:
+def get_pending_eligibility_count(institution, *, user=None) -> int:
     """Return count of active students awaiting residential eligibility verification."""
     if not institution:
         return 0
-    return User.objects.filter(
-        institution=institution,
-        groups__name=ROLE_STUDENT,
-        residential_eligibility=User.ResidentialEligibility.UNVERIFIED,
-        is_active=True,
-    ).distinct().count()
+    if user is not None and hasattr(user, "_cached_pending_eligibility_count"):
+        return user._cached_pending_eligibility_count
+    count = (
+        User.objects.filter(
+            institution=institution,
+            groups__name=ROLE_STUDENT,
+            residential_eligibility=User.ResidentialEligibility.UNVERIFIED,
+            is_active=True,
+        )
+        .values("id")
+        .distinct()
+        .count()
+    )
+    if user is not None:
+        user._cached_pending_eligibility_count = count
+    return count
 
 
 def get_student_detail_context(student: User, actor: User) -> dict:

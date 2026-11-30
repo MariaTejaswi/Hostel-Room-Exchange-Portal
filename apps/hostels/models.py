@@ -297,6 +297,14 @@ class Bed(TimeStampedModel):
     @property
     def is_occupied(self) -> bool:
         """Derived property checking whether an active allocation currently exists."""
+        if hasattr(self, "_has_active_occupancy"):
+            return bool(self._has_active_occupancy)
+        prefetched = getattr(self, "_prefetched_objects_cache", {})
+        if "occupancies" in prefetched:
+            return any(
+                occ.status == StudentOccupancy.OccupancyStatus.ACTIVE
+                for occ in prefetched["occupancies"]
+            )
         return self.occupancies.filter(status=StudentOccupancy.OccupancyStatus.ACTIVE).exists()
 
     @property

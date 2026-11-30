@@ -6,7 +6,7 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.urls import reverse
-from django.db.models import Q, Count
+from django.db.models import Count, Exists, OuterRef, Q
 
 from .models import (
     Hostel,
@@ -26,6 +26,7 @@ from .forms import (
 )
 from .selectors import (
     get_hostel_queryset_with_stats,
+    get_hostels_with_dashboard_stats,
     get_room_inventory_queryset,
     get_vacant_beds,
     get_eligible_unallocated_students,
@@ -65,56 +66,49 @@ def hostel_list_view(request):
     category_filter = request.GET.get("category")
     search_query = request.GET.get("q", "").strip()
 
-    base_qs = get_hostel_queryset_with_stats(institution=institution, user=user)
-
-    # Counts for category tabs (lightweight count without executing heavy correlated subqueries)
-    counts_qs = Hostel.objects.filter(institution=institution)
-    if user.is_warden_role:
-        from .selectors import get_warden_assigned_hostel_ids
-        counts_qs = counts_qs.filter(id__in=get_warden_assigned_hostel_ids(user))
-    category_counts = counts_qs.aggregate(
-        total=Count("id"),
-        boys=Count("id", filter=Q(resident_category=Hostel.ResidentCategory.MALE)),
-        girls=Count("id", filter=Q(resident_category=Hostel.ResidentCategory.FEMALE)),
-    )
-    total_count = category_counts["total"]
-    boys_count = category_counts["boys"]
-    girls_count = category_counts["girls"]
-
     student_verified_eligibility = None
     is_eligibility_verified = False
 
     if user.is_student_role:
         student_verified_eligibility = get_student_verified_eligibility(user)
         is_eligibility_verified = student_verified_eligibility is not None
-
-        if is_eligibility_verified:
-            # Enforce server-side: student strictly sees hostels matching verified eligibility.
-            # Query-string overrides (?category=female on male student) are denied server-side.
-            hostels_qs = base_qs.filter(resident_category=student_verified_eligibility)
-        else:
-            # Residential eligibility unverified:
-            # Provide read-only overview; bed selection and allocations are locked.
-            hostels_qs = base_qs
+        effective_category = student_verified_eligibility if is_eligibility_verified else None
     else:
-        # Authorized staff: preserve full oversight and hostel-scoped access
-        hostels_qs = base_qs
-        if category_filter in [Hostel.ResidentCategory.MALE, Hostel.ResidentCategory.FEMALE]:
-            hostels_qs = hostels_qs.filter(resident_category=category_filter)
-
-    if status_filter:
-        hostels_qs = hostels_qs.filter(status=status_filter)
-    if search_query:
-        hostels_qs = hostels_qs.filter(
-            Q(name__icontains=search_query) | Q(code__icontains=search_query)
+        effective_category = (
+            category_filter
+            if category_filter in [Hostel.ResidentCategory.MALE, Hostel.ResidentCategory.FEMALE]
+            else None
         )
 
-    hostels = list(hostels_qs)
+    hostels = get_hostels_with_dashboard_stats(
+        institution=institution,
+        user=user,
+        status_filter=status_filter,
+        category_filter=effective_category,
+        search_query=search_query,
+        include_floors=True,
+    )
+
+    if not status_filter and not effective_category and not search_query:
+        total_count = len(hostels)
+        boys_count = sum(1 for h in hostels if h.resident_category == Hostel.ResidentCategory.MALE)
+        girls_count = sum(1 for h in hostels if h.resident_category == Hostel.ResidentCategory.FEMALE)
+    else:
+        counts_qs = Hostel.objects.filter(institution=institution)
+        if user.is_warden_role:
+            counts_qs = counts_qs.filter(id__in=get_warden_assigned_hostel_ids(user))
+        if user.is_student_role and is_eligibility_verified:
+            counts_qs = counts_qs.filter(resident_category=student_verified_eligibility)
+        category_counts = counts_qs.aggregate(
+            total=Count("id"),
+            boys=Count("id", filter=Q(resident_category=Hostel.ResidentCategory.MALE)),
+            girls=Count("id", filter=Q(resident_category=Hostel.ResidentCategory.FEMALE)),
+        )
+        total_count = category_counts["total"]
+        boys_count = category_counts["boys"]
+        girls_count = category_counts["girls"]
+
     for h in hostels:
-        m_beds = getattr(h, "maintenance_beds", 0)
-        h.available_beds = max(0, h.total_beds - h.occupied_beds - m_beds)
-        h.available_operational_beds = h.available_beds
-        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
 
         # Human-readable occupancy label
         if h.total_beds == 0:
@@ -627,7 +621,17 @@ def bed_list_view(request):
         beds_qs = Bed.objects.filter(room__floor__block__hostel__institution=institution)
     else:
         beds_qs = Bed.objects.all()
-    beds_qs = beds_qs.select_related("room__floor__block__hostel").prefetch_related("occupancies")
+    beds_qs = (
+        beds_qs.select_related("room__floor__block__hostel")
+        .annotate(
+            _has_active_occupancy=Exists(
+                StudentOccupancy.objects.filter(
+                    bed_id=OuterRef("pk"),
+                    status=StudentOccupancy.OccupancyStatus.ACTIVE,
+                )
+            )
+        )
+    )
 
     if operational_status:
         beds_qs = beds_qs.filter(operational_status=operational_status)
@@ -686,7 +690,7 @@ def occupancy_list_view(request):
 
     institution = user.institution
     status_filter = request.GET.get("status", "active")
-    search_query = request.GET.get("q", "").strip()
+    search_query = (request.GET.get("q") or request.GET.get("search") or "").strip()
 
     qs = (
         StudentOccupancy.objects.all()

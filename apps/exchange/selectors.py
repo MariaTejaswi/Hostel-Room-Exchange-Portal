@@ -1,4 +1,4 @@
-from django.db.models import Count, F, Q, QuerySet
+from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q, QuerySet
 
 from apps.hostels.models import (
     Bed,
@@ -11,7 +11,9 @@ from apps.hostels.models import (
 )
 from apps.hostels.selectors import get_warden_assigned_hostel_ids
 
-from .models import ExchangeProposal, ExchangeRequest
+from .models import ExchangeProposal, ExchangeRequest, ProposalParticipant
+
+_UNSET = object()
 
 
 def get_student_exchange_requests(student) -> QuerySet:
@@ -121,18 +123,27 @@ def get_eligible_floors_for_block(student, block_id) -> QuerySet:
     ).order_by("floor_number")
 
 
-def get_floor_room_summaries_for_exchange(student, floor_id: int | str) -> list[dict]:
+def get_floor_room_summaries_for_exchange(student, floor_id: int | str, current_bed_id=_UNSET) -> list[dict]:
     """
     Return compact room summaries for a selected floor.
-    Calculates bed counts without materializing all beds or resident records in memory.
+    Calculates bed counts without materializing all historical occupancy records in memory.
     """
-    current_occupancy = (
-        StudentOccupancy.objects.filter(
-            student=student,
-            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+    if current_bed_id is _UNSET:
+        current_bed_id = (
+            StudentOccupancy.objects.filter(
+                student=student,
+                status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            )
+            .values_list("bed_id", flat=True)
+            .first()
         )
-        .values_list("bed_id", flat=True)
-        .first()
+
+    active_occ_prefetch = Prefetch(
+        "beds__occupancies",
+        queryset=StudentOccupancy.objects.filter(
+            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        ).only("id", "bed_id", "status"),
+        to_attr="active_occupancies",
     )
 
     rooms = (
@@ -144,17 +155,16 @@ def get_floor_room_summaries_for_exchange(student, floor_id: int | str) -> list[
             floor__block__hostel__status=Hostel.Status.ACTIVE,
             floor__block__hostel__resident_category=student.residential_eligibility,
         )
-        .select_related("floor__block__hostel")
         .prefetch_related(
             "beds",
-            "beds__occupancies",
+            active_occ_prefetch,
         )
         .order_by("room_number")
     )
 
     summaries = []
     for room in rooms:
-        beds = room.beds.all()
+        beds = list(room.beds.all())
         total_beds = len(beds)
         vacant_beds = 0
         occupied_target_beds = 0
@@ -167,11 +177,8 @@ def get_floor_room_summaries_for_exchange(student, floor_id: int | str) -> list[
         )
 
         for bed in beds:
-            is_active_occupant = any(
-                occ.status == StudentOccupancy.OccupancyStatus.ACTIVE
-                for occ in bed.occupancies.all()
-            )
-            is_current = (current_occupancy is not None and bed.id == current_occupancy)
+            is_active_occupant = bool(getattr(bed, "active_occupancies", ()))
+            is_current = (current_bed_id is not None and bed.id == current_bed_id)
             if is_current:
                 has_current_bed = True
 
@@ -211,12 +218,20 @@ def get_floor_room_summaries_for_exchange(student, floor_id: int | str) -> list[
     return summaries
 
 
-def get_room_bed_details_for_exchange(student, room_id: int | str) -> dict | None:
+def get_room_bed_details_for_exchange(student, room_id: int | str, current_bed_id=_UNSET) -> dict | None:
     """
     Return detailed bed data for one specific room, strictly verifying institution and eligibility.
     Distinguishes Vacant, Occupied (swap target), Current Bed, and Unavailable states without
     leaking any student identities or sensitive info.
     """
+    active_occ_prefetch = Prefetch(
+        "beds__occupancies",
+        queryset=StudentOccupancy.objects.filter(
+            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        ).only("id", "bed_id", "status"),
+        to_attr="active_occupancies",
+    )
+
     room = (
         Room.objects.filter(
             id=room_id,
@@ -227,20 +242,24 @@ def get_room_bed_details_for_exchange(student, room_id: int | str) -> dict | Non
             floor__block__hostel__resident_category=student.residential_eligibility,
         )
         .select_related("floor__block__hostel")
-        .prefetch_related("beds", "beds__occupancies")
+        .prefetch_related(
+            Prefetch("beds", queryset=Bed.objects.order_by("bed_label")),
+            active_occ_prefetch,
+        )
         .first()
     )
     if not room:
         return None
 
-    current_occupancy_bed_id = (
-        StudentOccupancy.objects.filter(
-            student=student,
-            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+    if current_bed_id is _UNSET:
+        current_bed_id = (
+            StudentOccupancy.objects.filter(
+                student=student,
+                status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            )
+            .values_list("bed_id", flat=True)
+            .first()
         )
-        .values_list("bed_id", flat=True)
-        .first()
-    )
 
     room_in_service = (
         room.is_active
@@ -248,12 +267,9 @@ def get_room_bed_details_for_exchange(student, room_id: int | str) -> dict | Non
     )
 
     bed_list = []
-    for bed in room.beds.all().order_by("bed_label"):
-        is_current = (current_occupancy_bed_id is not None and bed.id == current_occupancy_bed_id)
-        has_active_occupancy = any(
-            occ.status == StudentOccupancy.OccupancyStatus.ACTIVE
-            for occ in bed.occupancies.all()
-        )
+    for bed in room.beds.all():
+        is_current = (current_bed_id is not None and bed.id == current_bed_id)
+        has_active_occupancy = bool(getattr(bed, "active_occupancies", ()))
         bed_in_service = (
             bed.is_active
             and bed.operational_status == OperationalStatus.IN_SERVICE
@@ -338,16 +354,9 @@ def get_student_proposal(student, proposal_id) -> ExchangeProposal | None:
     )
 
 
-def get_approvals_queryset(user) -> QuerySet:
-    """
-    Return exchange proposals scoped to the user's authority for approval/review:
-    - Chief Warden: cross-hostel proposals within their institution (hostel_count > 1).
-    - Warden: same-hostel proposals within their assigned hostels (hostel_count == 1).
-    - Dean: all proposals within their institution (read-only review/analytics).
-    - Others: none.
-    Excludes DRAFT proposals.
-    """
-    if not user or not user.is_authenticated or not getattr(user, "institution", None):
+def _get_approvals_base_queryset(user) -> QuerySet:
+    """Return un-prefetched ExchangeProposal queryset scoped to the user's review authority."""
+    if not user or not user.is_authenticated or not getattr(user, "institution_id", None):
         return ExchangeProposal.objects.none()
 
     is_cw = getattr(user, "is_chief_warden_role", False)
@@ -358,7 +367,7 @@ def get_approvals_queryset(user) -> QuerySet:
         return ExchangeProposal.objects.none()
 
     qs = (
-        ExchangeProposal.objects.filter(institution=user.institution)
+        ExchangeProposal.objects.filter(institution_id=user.institution_id)
         .exclude(status=ExchangeProposal.Status.DRAFT)
         .annotate(
             hostel_count=Count(
@@ -366,7 +375,49 @@ def get_approvals_queryset(user) -> QuerySet:
                 distinct=True,
             )
         )
-        .select_related("institution")
+    )
+
+    if is_dean:
+        return qs
+
+    if is_cw and is_w:
+        assigned_hostels = get_warden_assigned_hostel_ids(user)
+        in_assigned = Exists(
+            ProposalParticipant.objects.filter(
+                proposal_id=OuterRef("pk"),
+                current_occupancy__bed__room__floor__block__hostel_id__in=assigned_hostels,
+            )
+        )
+        qs = qs.filter(Q(hostel_count__gt=1) | (Q(hostel_count=1) & in_assigned))
+    elif is_cw:
+        qs = qs.filter(hostel_count__gt=1)
+    elif is_w:
+        assigned_hostels = get_warden_assigned_hostel_ids(user)
+        in_assigned = Exists(
+            ProposalParticipant.objects.filter(
+                proposal_id=OuterRef("pk"),
+                current_occupancy__bed__room__floor__block__hostel_id__in=assigned_hostels,
+            )
+        )
+        qs = qs.filter(hostel_count=1).filter(in_assigned)
+
+    return qs
+
+
+def get_approvals_queryset(user) -> QuerySet:
+    """
+    Return exchange proposals scoped to the user's authority for approval/review:
+    - Chief Warden: cross-hostel proposals within their institution (hostel_count > 1).
+    - Warden: same-hostel proposals within their assigned hostels (hostel_count == 1).
+    - Dean: all proposals within their institution (read-only review/analytics).
+    - Others: none.
+    Excludes DRAFT proposals.
+    """
+    qs = _get_approvals_base_queryset(user)
+    if qs is ExchangeProposal.objects.none():
+        return qs
+    return (
+        qs.select_related("institution")
         .prefetch_related(
             "participants__student",
             "participants__current_occupancy__bed__room__floor__block__hostel",
@@ -378,30 +429,6 @@ def get_approvals_queryset(user) -> QuerySet:
         .order_by("-created_at")
     )
 
-    if is_dean:
-        # Dean has institution-wide read-only view of all non-draft proposals
-        return qs
-
-    if is_cw and is_w:
-        assigned_hostels = get_warden_assigned_hostel_ids(user)
-        qs = qs.filter(
-            Q(hostel_count__gt=1)
-            | (
-                Q(hostel_count=1)
-                & Q(participants__current_occupancy__bed__room__floor__block__hostel_id__in=assigned_hostels)
-            )
-        ).distinct()
-    elif is_cw:
-        qs = qs.filter(hostel_count__gt=1)
-    elif is_w:
-        assigned_hostels = get_warden_assigned_hostel_ids(user)
-        qs = qs.filter(
-            hostel_count=1,
-            participants__current_occupancy__bed__room__floor__block__hostel_id__in=assigned_hostels,
-        ).distinct()
-
-    return qs
-
 
 def get_pending_approvals_count(user) -> int:
     """Return count of proposals awaiting approval within the user's authority scope with request-level caching."""
@@ -409,7 +436,13 @@ def get_pending_approvals_count(user) -> int:
         return 0
     if hasattr(user, "_cached_pending_approvals_count"):
         return user._cached_pending_approvals_count
-    count = get_approvals_queryset(user).filter(status=ExchangeProposal.Status.PENDING_APPROVAL).count()
+    count = (
+        _get_approvals_base_queryset(user)
+        .filter(status=ExchangeProposal.Status.PENDING_APPROVAL)
+        .values("id")
+        .distinct()
+        .count()
+    )
     user._cached_pending_approvals_count = count
     return count
 
@@ -459,14 +492,9 @@ def can_user_decide_proposal(user, proposal: ExchangeProposal) -> tuple[bool, st
         return True, ""
 
 
-def get_vacant_transfers_queryset(user) -> QuerySet:
-    """
-    Return vacant-bed transfer requests within the user's authority scope.
-    - Dean: all vacant transfers in institution.
-    - Chief Warden: cross-hostel vacant transfers in institution + same-hostel in assigned hostels (if also warden).
-    - Warden: same-hostel vacant transfers in assigned hostels.
-    """
-    if not user or not user.is_authenticated or not getattr(user, "institution", None):
+def _get_vacant_transfers_base_queryset(user) -> QuerySet:
+    """Return un-prefetched vacant-bed transfer requests scoped to the user's authority."""
+    if not user or not user.is_authenticated or not getattr(user, "institution_id", None):
         return ExchangeRequest.objects.none()
 
     is_cw = getattr(user, "is_chief_warden_role", False)
@@ -476,22 +504,9 @@ def get_vacant_transfers_queryset(user) -> QuerySet:
     if not (is_cw or is_w or is_dean):
         return ExchangeRequest.objects.none()
 
-    qs = (
-        ExchangeRequest.objects.filter(
-            institution=user.institution,
-            request_type=ExchangeRequest.RequestType.VACANT_TRANSFER,
-        )
-        .select_related(
-            "student",
-            "institution",
-            "current_occupancy__bed__room__floor__block__hostel",
-            "preferred_bed__room__floor__block__hostel",
-        )
-        .prefetch_related(
-            "approvals__authority_user",
-            "approvals__scope_hostel",
-        )
-        .order_by("-submitted_at", "-created_at")
+    qs = ExchangeRequest.objects.filter(
+        institution_id=user.institution_id,
+        request_type=ExchangeRequest.RequestType.VACANT_TRANSFER,
     )
 
     if is_dean:
@@ -518,6 +533,29 @@ def get_vacant_transfers_queryset(user) -> QuerySet:
         qs = qs.filter(is_same_assigned)
 
     return qs
+
+
+def get_vacant_transfers_queryset(user) -> QuerySet:
+    """
+    Return vacant-bed transfer requests within the user's authority scope.
+    - Dean: all vacant transfers in institution.
+    - Chief Warden: cross-hostel vacant transfers in institution + same-hostel in assigned hostels (if also warden).
+    - Warden: same-hostel vacant transfers in assigned hostels.
+    """
+    qs = _get_vacant_transfers_base_queryset(user)
+    return (
+        qs.select_related(
+            "student",
+            "institution",
+            "current_occupancy__bed__room__floor__block__hostel",
+            "preferred_bed__room__floor__block__hostel",
+        )
+        .prefetch_related(
+            "approvals__authority_user",
+            "approvals__scope_hostel",
+        )
+        .order_by("-submitted_at", "-created_at")
+    )
 
 
 def get_vacant_transfer_detail(user, request_id) -> ExchangeRequest | None:
@@ -568,7 +606,12 @@ def get_pending_vacant_transfers_count(user) -> int:
     """Return count of vacant transfers awaiting approval within the user's authority scope."""
     if not user or not user.is_authenticated:
         return 0
-    return get_vacant_transfers_queryset(user).filter(status=ExchangeRequest.Status.PENDING_APPROVAL).count()
+    return (
+        _get_vacant_transfers_base_queryset(user)
+        .filter(status=ExchangeRequest.Status.PENDING_APPROVAL)
+        .values("id")
+        .count()
+    )
 
 
 

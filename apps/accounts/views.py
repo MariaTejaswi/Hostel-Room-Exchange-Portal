@@ -49,6 +49,91 @@ from .services import (
 from apps.core.models import AuditLog
 
 
+def _build_demo_accounts_context():
+    show_demo_accounts = getattr(settings, "SHOW_DEMO_ACCOUNTS", True)
+    demo_accounts = []
+    default_demo_password = ""
+
+    if not show_demo_accounts:
+        return show_demo_accounts, demo_accounts, default_demo_password
+
+    default_demo_password = os.getenv("DEMO_DEFAULT_PASSWORD", "RoomLoop2026!")
+    raw_demo_accounts = [
+        {
+            "role_id": "student",
+            "label": "Student",
+            "name": "Arun Kumar",
+            "email": "arun.kumar@student.roomloop.edu",
+            "badge": "Resident Student",
+            "description": "Student room dashboard & swap center",
+            "icon": "academic-cap",
+        },
+        {
+            "role_id": "warden",
+            "label": "Warden",
+            "name": "Dr. Alok Sharma",
+            "email": "warden.north@roomloop.edu",
+            "badge": "Hostel Authority",
+            "description": "North residence allocations & approvals",
+            "icon": "shield-check",
+        },
+        {
+            "role_id": "chief_warden",
+            "label": "Chief Warden",
+            "name": "Prof. Ramanathan K.",
+            "email": "chief.warden@roomloop.edu",
+            "badge": "Campus Authority",
+            "description": "Cross-hostel approvals & campus governance",
+            "icon": "badge-check",
+        },
+        {
+            "role_id": "hostel_admin",
+            "label": "Hostel Administrator",
+            "name": "Suresh Verma",
+            "email": "hostel.admin@roomloop.edu",
+            "badge": "Operations",
+            "description": "Residential policy & student onboarding",
+            "icon": "building-office",
+        },
+        {
+            "role_id": "dean",
+            "label": "Dean",
+            "name": "Prof. Aruna Roy",
+            "email": "dean@roomloop.edu",
+            "badge": "Student Welfare",
+            "description": "Institution-wide audit & live analytics",
+            "icon": "chart-bar",
+        },
+        {
+            "role_id": "sysadmin",
+            "label": "System Administrator",
+            "name": "System Administrator",
+            "email": "admin@roomloop.edu",
+            "badge": "Platform Tech",
+            "description": "Role governance & system health",
+            "icon": "cog",
+        },
+    ]
+
+    cache_key = "roomloop_login_demo_active_emails"
+    existing_emails_lower = cache.get(cache_key)
+    if existing_emails_lower is None:
+        existing_emails = set(
+            User.objects.filter(
+                email__in=[d["email"] for d in raw_demo_accounts],
+                is_active=True,
+            ).values_list("email", flat=True)
+        )
+        existing_emails_lower = {e.lower() for e in existing_emails}
+        cache.set(cache_key, existing_emails_lower, timeout=300)
+    for item in raw_demo_accounts:
+        item["is_available"] = item["email"].lower() in existing_emails_lower
+        item["password"] = default_demo_password
+        demo_accounts.append(item)
+
+    return show_demo_accounts, demo_accounts, default_demo_password
+
+
 def login_view(request):
     """User login view supporting session persistence, role redirection, and configurable demo shortcuts."""
     if request.user.is_authenticated:
@@ -59,99 +144,20 @@ def login_view(request):
     if request.method == "GET" and "next" in request.GET:
         return redirect("accounts:login")
 
-    show_demo_accounts = getattr(settings, "SHOW_DEMO_ACCOUNTS", True)
-    demo_accounts = []
-    default_demo_password = ""
-
-    if show_demo_accounts:
-        default_demo_password = os.getenv("DEMO_DEFAULT_PASSWORD", "RoomLoop2026!")
-        raw_demo_accounts = [
-            {
-                "role_id": "student",
-                "label": "Student",
-                "name": "Arun Kumar",
-                "email": "arun.kumar@student.roomloop.edu",
-                "badge": "Resident Student",
-                "description": "Student room dashboard & swap center",
-                "icon": "academic-cap",
-            },
-            {
-                "role_id": "warden",
-                "label": "Warden",
-                "name": "Dr. Alok Sharma",
-                "email": "warden.north@roomloop.edu",
-                "badge": "Hostel Authority",
-                "description": "North residence allocations & approvals",
-                "icon": "shield-check",
-            },
-            {
-                "role_id": "chief_warden",
-                "label": "Chief Warden",
-                "name": "Prof. Ramanathan K.",
-                "email": "chief.warden@roomloop.edu",
-                "badge": "Campus Authority",
-                "description": "Cross-hostel approvals & campus governance",
-                "icon": "badge-check",
-            },
-            {
-                "role_id": "hostel_admin",
-                "label": "Hostel Administrator",
-                "name": "Suresh Verma",
-                "email": "hostel.admin@roomloop.edu",
-                "badge": "Operations",
-                "description": "Residential policy & student onboarding",
-                "icon": "building-office",
-            },
-            {
-                "role_id": "dean",
-                "label": "Dean",
-                "name": "Prof. Aruna Roy",
-                "email": "dean@roomloop.edu",
-                "badge": "Student Welfare",
-                "description": "Institution-wide audit & live analytics",
-                "icon": "chart-bar",
-            },
-            {
-                "role_id": "sysadmin",
-                "label": "System Administrator",
-                "name": "System Administrator",
-                "email": "admin@roomloop.edu",
-                "badge": "Platform Tech",
-                "description": "Role governance & system health",
-                "icon": "cog",
-            },
-        ]
-
-        cache_key = "roomloop_login_demo_active_emails"
-        existing_emails_lower = cache.get(cache_key)
-        if existing_emails_lower is None:
-            existing_emails = set(
-                User.objects.filter(
-                    email__in=[d["email"] for d in raw_demo_accounts],
-                    is_active=True,
-                ).values_list("email", flat=True)
-            )
-            existing_emails_lower = {e.lower() for e in existing_emails}
-            cache.set(cache_key, existing_emails_lower, timeout=300)
-        for item in raw_demo_accounts:
-            item["is_available"] = item["email"].lower() in existing_emails_lower
-            item["password"] = default_demo_password
-            demo_accounts.append(item)
-
     if request.method == "POST":
         form = LoginForm(request.POST)
         if form.is_valid():
             user = form.user
-            login(request, user)
             if form.cleaned_data.get("remember_me"):
                 request.session.set_expiry(60 * 60 * 24 * 30)  # 30 days
             else:
                 request.session.set_expiry(0)  # Expires when browser closes
+            login(request, user)
 
-            # Audit login event
+            # Audit login event using institution_id to avoid lazy FK lookup
             AuditLog.objects.create(
                 acting_user=user,
-                institution=user.institution,
+                institution_id=user.institution_id,
                 action="USER_LOGIN",
                 target_type="User",
                 target_id=str(user.id),
@@ -164,6 +170,7 @@ def login_view(request):
     else:
         form = LoginForm()
 
+    show_demo_accounts, demo_accounts, default_demo_password = _build_demo_accounts_context()
     context = {
         "form": form,
         "show_demo_accounts": show_demo_accounts,
@@ -178,7 +185,7 @@ def logout_view(request):
     if request.user.is_authenticated:
         AuditLog.objects.create(
             acting_user=request.user,
-            institution=request.user.institution,
+            institution_id=request.user.institution_id,
             action="USER_LOGOUT",
             target_type="User",
             target_id=str(request.user.id),
@@ -266,32 +273,45 @@ def password_change_view(request):
 def student_dashboard_view(request):
     """Student Accommodation Dashboard."""
     from apps.hostels.selectors import get_student_dashboard_context
-    from apps.exchange.selectors import get_student_exchange_requests, get_student_proposals
-    from apps.exchange.models import ExchangeProposal, ProposalParticipant
+    from apps.exchange.models import ExchangeProposal, ExchangeRequest, ProposalParticipant
     from apps.hostels.models import Hostel
 
     context = get_student_dashboard_context(request.user)
-    context["exchange_requests"] = get_student_exchange_requests(request.user)[:3]
+    context["exchange_requests"] = (
+        ExchangeRequest.objects.filter(student=request.user)
+        .select_related("preferred_bed__room__floor__block__hostel")
+        .only(
+            "id",
+            "request_type",
+            "status",
+            "submitted_at",
+            "created_at",
+            "preferred_bed__room__room_number",
+            "preferred_bed__room__floor__block__hostel__name",
+        )
+        .order_by("-submitted_at", "-created_at")[:3]
+    )
     context["incoming_proposals"] = (
-        get_student_proposals(request.user)
-        .filter(
+        ExchangeProposal.objects.filter(
             status=ExchangeProposal.Status.PENDING_ACCEPTANCE,
             participants__student=request.user,
             participants__response_status=ProposalParticipant.ResponseStatus.PENDING,
         )
+        .only("id", "expires_at", "created_at")
         .distinct()
+        .order_by("-created_at")
     )
     context["active_nav"] = "dashboard"
 
-    # Eligible hostels overview for verified students
+    # Eligible hostels overview for verified students (annotated to avoid N+1 blocks.count)
     if request.user.residential_eligibility in [Hostel.ResidentCategory.MALE, Hostel.ResidentCategory.FEMALE]:
-        context["eligible_hostels"] = (
+        context["eligible_hostels"] = list(
             Hostel.objects.filter(
-                institution=request.user.institution,
+                institution_id=request.user.institution_id,
                 status=Hostel.Status.ACTIVE,
                 resident_category=request.user.residential_eligibility,
             )
-            .prefetch_related("blocks")
+            .annotate(blocks_count=Count("blocks", distinct=True))
             .order_by("name")
         )
     else:
@@ -334,7 +354,10 @@ def hostel_admin_dashboard_view(request):
 
     from apps.hostels.selectors import get_admin_dashboard_context
     context = get_admin_dashboard_context(request.user)
-    context["pending_eligibility_count"] = get_pending_eligibility_count(request.user.institution)
+    context["pending_eligibility_count"] = get_pending_eligibility_count(
+        request.user.institution,
+        user=request.user,
+    )
     context["active_nav"] = "dashboard"
     return render(request, "dashboards/hostel_admin.html", context)
 
@@ -422,21 +445,15 @@ def dashboard_stats_api_view(request):
 
     try:
         if user.is_student_role:
-            from apps.exchange.selectors import get_student_exchange_requests, get_student_proposals
-            from apps.exchange.models import ExchangeProposal, ProposalParticipant
+            from apps.exchange.models import ExchangeProposal, ExchangeRequest, ProposalParticipant
             from apps.hostels.models import Hostel
 
-            active_reqs = get_student_exchange_requests(user).count()
-            incoming_props = (
-                get_student_proposals(user)
-                .filter(
-                    status=ExchangeProposal.Status.PENDING_ACCEPTANCE,
-                    participants__student=user,
-                    participants__response_status=ProposalParticipant.ResponseStatus.PENDING,
-                )
-                .distinct()
-                .count()
-            )
+            active_reqs = ExchangeRequest.objects.filter(student=user).count()
+            incoming_props = ProposalParticipant.objects.filter(
+                student=user,
+                response_status=ProposalParticipant.ResponseStatus.PENDING,
+                proposal__status=ExchangeProposal.Status.PENDING_ACCEPTANCE,
+            ).count()
             if user.residential_eligibility in [Hostel.ResidentCategory.MALE, Hostel.ResidentCategory.FEMALE]:
                 eligible_hostels_count = Hostel.objects.filter(
                     institution=user.institution,
@@ -452,52 +469,9 @@ def dashboard_stats_api_view(request):
                 "active_requests": active_reqs,
                 "incoming_proposals": incoming_props,
             }
-        elif user.is_warden_role:
-            from apps.hostels.selectors import get_warden_dashboard_context
-            ctx = get_warden_dashboard_context(user)
-            stats = {
-                "vacant_beds": ctx.get("vacant_beds", 0),
-                "pending_reviews_count": ctx.get("pending_reviews_count", 0),
-                "occupied_beds": ctx.get("occupied_beds", 0),
-                "occupancy_pct": ctx.get("occupancy_pct", 0),
-                "total_beds": ctx.get("total_beds", 0),
-                "total_rooms": ctx.get("total_rooms", 0),
-            }
-        elif user.is_chief_warden_role:
-            from apps.hostels.selectors import get_chief_warden_dashboard_context
-            ctx = get_chief_warden_dashboard_context(user)
-            stats = {
-                "total_hostels": ctx.get("total_hostels", 0),
-                "total_beds": ctx.get("total_beds", 0),
-                "occupied_beds": ctx.get("occupied_beds", 0),
-                "available_beds": ctx.get("available_beds", 0),
-                "occupancy_pct": ctx.get("occupancy_pct", 0),
-                "cross_hostel_requests_count": ctx.get("cross_hostel_requests_count", 0),
-            }
-        elif user.is_hostel_admin_role:
-            from apps.hostels.selectors import get_admin_dashboard_context
-            ctx = get_admin_dashboard_context(user)
-            pending_elig = get_pending_eligibility_count(user.institution)
-            stats = {
-                "total_hostels": ctx.get("total_hostels", 0),
-                "total_rooms": ctx.get("total_rooms", 0),
-                "total_beds": ctx.get("total_beds", 0),
-                "occupied_beds": ctx.get("occupied_beds", 0),
-                "available_beds": ctx.get("available_beds", 0),
-                "occupancy_pct": ctx.get("occupancy_pct", 0),
-                "pending_eligibility_count": pending_elig,
-            }
-        elif user.is_dean_role:
-            from apps.hostels.selectors import get_dean_dashboard_context
-            ctx = get_dean_dashboard_context(user)
-            stats = {
-                "total_hostels": ctx.get("total_hostels", 0),
-                "total_rooms": ctx.get("total_rooms", 0),
-                "total_beds": ctx.get("total_beds", 0),
-                "occupied_beds": ctx.get("occupied_beds", 0),
-                "available_beds": ctx.get("available_beds", 0),
-                "occupancy_pct": ctx.get("occupancy_pct", 0),
-            }
+        elif user.is_warden_role or user.is_chief_warden_role or user.is_hostel_admin_role or user.is_dean_role:
+            from apps.hostels.selectors import get_role_dashboard_stats
+            stats = get_role_dashboard_stats(user)
         elif user.is_sysadmin_role or user.is_superuser:
             user_stats = User.objects.aggregate(
                 total_users=Count("id"),

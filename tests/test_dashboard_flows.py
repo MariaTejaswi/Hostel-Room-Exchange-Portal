@@ -760,4 +760,48 @@ def test_dashboard_stats_api_all_roles(client, request, fixture_name, expected_k
         assert key in data["stats"], f"Missing expected key '{key}' in stats for role {user.primary_role}"
 
 
+@pytest.mark.django_db
+def test_hostel_admin_dashboard_shows_live_policy_settings(client, admin_user, institution):
+    """Verify Hostel Admin dashboard reflects live PolicyRule values instead of hardcoded placeholders."""
+    from apps.exchange.models import PolicyRule
+
+    PolicyRule.objects.update_or_create(
+        institution=institution,
+        key=PolicyRule.Key.REQUEST_VALIDITY_DAYS,
+        defaults={"value": {"value": 3}, "is_active": True},
+    )
+    PolicyRule.objects.update_or_create(
+        institution=institution,
+        key=PolicyRule.Key.COOLING_OFF_DAYS,
+        defaults={"value": {"value": 1}, "is_active": True},
+    )
+    PolicyRule.objects.update_or_create(
+        institution=institution,
+        key=PolicyRule.Key.MAX_CYCLE_LENGTH,
+        defaults={"value": {"value": 5}, "is_active": True},
+    )
+    PolicyRule.objects.update_or_create(
+        institution=institution,
+        key=PolicyRule.Key.PROPOSAL_ACCEPTANCE_WINDOW_HOURS,
+        defaults={"value": {"value": 48}, "is_active": True},
+    )
+
+    client.force_login(admin_user)
+    resp = client.get(reverse("accounts:dashboard_admin"))
+    assert resp.status_code == 200
+    html = resp.content.decode()
+    assert "3 days" in html
+    assert "1 day" in html
+    assert "5 students" in html
+    assert "48 hours" in html
+    assert "14 days" not in html
+
+    stats_resp = client.get(reverse("accounts:dashboard_stats_api"))
+    assert stats_resp.status_code == 200
+    stats = stats_resp.json()["stats"]
+    assert stats["request_validity_label"] == "3 days"
+    assert stats["cooling_off_label"] == "1 day"
+
+
+
 

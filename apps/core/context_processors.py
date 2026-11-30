@@ -41,7 +41,7 @@ def navigation_context(request):
         context["can_assign_occupancy"] = False  # Denied routine allocations; emergency workflow deferred
         if getattr(user, "institution", None):
             from apps.accounts.selectors import get_pending_eligibility_count
-            context["pending_eligibility_count"] = get_pending_eligibility_count(user.institution)
+            context["pending_eligibility_count"] = get_pending_eligibility_count(user.institution, user=user)
     elif role == "Chief Warden":
         context["user_role"] = "Chief Warden"
         context["user_role_label"] = "Chief Warden"
@@ -80,7 +80,7 @@ def navigation_context(request):
         from apps.exchange.models import Notification
         recent = list(
             Notification.objects.filter(recipient=user)
-            .select_related("exchange_request", "proposal")
+            .only("id", "notification_type", "message", "read_at", "created_at")
             .order_by("-created_at")[:5]
         )
         context["recent_notifications"] = recent

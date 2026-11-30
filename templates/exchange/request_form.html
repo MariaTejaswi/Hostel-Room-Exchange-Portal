@@ -140,8 +140,8 @@
             </div>
         </div>
 
-        <!-- Sticky Location & Selected Room/Bed Bar (Specific Bed Mode) -->
-        <div id="sticky-selection-bar" class="sticky top-14 z-20 bg-white/95 backdrop-blur-md border border-slate-200 p-3 rounded-xl shadow-xs flex flex-wrap items-center justify-between gap-2">
+        <!-- Location & Selected Room/Bed Status Bar (Specific Bed Mode) -->
+        <div id="sticky-selection-bar" style="position: static;" class="static bg-white/95 border border-slate-200 p-3 rounded-xl shadow-xs flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 text-xs min-w-0">
                 <span class="w-2 h-2 rounded-full bg-teal-600 flex-shrink-0"></span>
                 <span class="text-slate-500 font-medium">Browsing:</span>
@@ -151,7 +151,7 @@
                     {% if selected_floor %} &bull; {{ selected_floor.floor_label }}{% endif %}
                 </strong>
             </div>
-            <div class="flex items-center gap-2 text-xs">
+            <div class="flex items-center gap-2 text-xs flex-shrink-0">
                 <span class="text-slate-500 font-medium">Target Bed:</span>
                 <span id="sticky-bed-badge" class="px-2 py-0.5 rounded font-mono font-semibold {% if selected_bed %}bg-emerald-100 text-emerald-800 border border-emerald-300{% else %}bg-slate-100 text-slate-500 border border-slate-200{% endif %}">
                     {% if selected_bed %}Room {{ selected_bed.room.room_number }} · Bed {{ selected_bed.bed_label }}{% else %}None selected{% endif %}

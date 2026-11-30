@@ -233,6 +233,23 @@ document.addEventListener("DOMContentLoaded", function () {
           });
         }
 
+        // Update occupancy chart bars if present
+        const totalBeds = Number(data.stats.total_beds || 0);
+        const occupiedBeds = Number(data.stats.occupied_beds || 0);
+        const vacantBeds = Number(data.stats.vacant_beds || 0);
+        const occBar = document.querySelector('[data-bar="occupied"]');
+        const vacBar = document.querySelector('[data-bar="vacant"]');
+        if (occBar) {
+          const occH = totalBeds > 0 && occupiedBeds > 0 ? Math.max(8, Math.min(100, Math.round((occupiedBeds / totalBeds) * 100))) : 0;
+          occBar.style.height = `${occH}%`;
+          occBar.style.minHeight = occH === 0 ? "2px" : "";
+        }
+        if (vacBar) {
+          const vacH = totalBeds > 0 && vacantBeds > 0 ? Math.max(8, Math.min(100, Math.round((vacantBeds / totalBeds) * 100))) : 0;
+          vacBar.style.height = `${vacH}%`;
+          vacBar.style.minHeight = vacH === 0 ? "2px" : "";
+        }
+
         // Update timestamp if present
         const timestampEls = document.querySelectorAll("[data-stat-timestamp]");
         timestampEls.forEach((el) => {

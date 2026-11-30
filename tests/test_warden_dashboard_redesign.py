@@ -121,3 +121,43 @@ def test_warden_unassigned_empty_state_rendering(client, institution, roles):
 
     assert "No hostel has been assigned to your account" in html
     assert "Unassigned" in html
+    assert "Boys Hostel 01" not in html
+    assert "Admitted 4 first-semester requests" not in html
+
+
+@pytest.mark.django_db
+def test_warden_dashboard_proportional_bars_search_and_real_activity(client, warden_user, student_user, hostel_setup):
+    """Verify bar heights scale proportionally, search uses q, and real audit activities render."""
+    from apps.core.models import AuditLog
+
+    occ = StudentOccupancy.objects.create(
+        student=student_user,
+        bed=hostel_setup["bed_a"],
+        institution=warden_user.institution,
+        status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        source=StudentOccupancy.AllocationSource.ADMINISTRATIVE,
+    )
+    AuditLog.objects.create(
+        acting_user=warden_user,
+        institution=warden_user.institution,
+        action="OCCUPANCY_ASSIGNED",
+        target_type="StudentOccupancy",
+        target_id=str(occ.id),
+        change_summary="Assigned student to Bed A",
+    )
+
+    client.force_login(warden_user)
+    response = client.get(reverse("accounts:dashboard_warden"))
+    assert response.status_code == 200
+    html = response.content.decode()
+
+    assert 'name="q"' in html
+    assert 'name="search"' not in html
+    assert "Assigned student to Bed A" in html
+    assert "Admitted 4 first-semester requests" not in html
+    assert "height: 50%;" in html
+
+    # Verify occupancy search works from both q and legacy search param
+    r_q = client.get(reverse("hostels:occupancy_list"), {"q": student_user.full_name})
+    assert r_q.status_code == 200
+    assert student_user.full_name in r_q.content.decode()

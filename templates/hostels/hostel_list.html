@@ -4,16 +4,16 @@
 {% block breadcrumb_current %}Hostels{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+<div class="space-y-6 min-w-0 w-full">
     <!-- Header -->
     <div class="no-collision-header">
-        <div>
+        <div class="min-w-0 flex-1">
             <h1 class="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">Hostel Inventory</h1>
             <p class="mt-1 text-xs text-slate-500">Explore residential facilities, room hierarchies, and operational capacity across campus.</p>
         </div>
         {% if can_manage_inventory %}
         <div class="no-collision-actions">
-            <a href="{% url 'hostels:hostel_builder' %}" class="btn-primary btn-sm flex items-center gap-1.5 shadow-2xs">
+            <a href="{% url 'hostels:hostel_builder' %}" class="btn-primary btn-sm flex items-center gap-1.5 shadow-card whitespace-nowrap">
                 <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
                 <span>Hostel Builder</span>
             </a>
@@ -67,37 +67,37 @@
     <div class="card p-3 sm:p-4 bg-white border border-slate-200 rounded-xl space-y-3">
         <!-- Category Tabs -->
         <div class="flex items-center gap-1.5 border-b border-slate-100 pb-2.5 overflow-x-auto text-xs">
-            <a href="{% url 'hostels:hostel_list' %}{% if search_query %}?q={{ search_query }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition-colors {% if not category_filter %}bg-teal-700 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+            <a href="{% url 'hostels:hostel_list' %}{% if search_query or status_filter %}?{% if search_query %}q={{ search_query|urlencode }}{% endif %}{% if search_query and status_filter %}&{% endif %}{% if status_filter %}status={{ status_filter|urlencode }}{% endif %}{% endif %}"
+               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors {% if not category_filter %}bg-teal-700 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                 <span>All Hostels</span>
-                <span class="text-[10px] px-1.5 py-0.2 rounded-full {% if not category_filter %}bg-teal-800 text-teal-100{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ total_count }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded-full {% if not category_filter %}bg-teal-800 text-teal-100{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ total_count }}</span>
             </a>
 
             {% if not is_student or student_verified_eligibility == 'male' %}
-            <a href="{% url 'hostels:hostel_list' %}?category=male{% if search_query %}&q={{ search_query }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition-colors {% if category_filter == 'male' %}bg-slate-800 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+            <a href="{% url 'hostels:hostel_list' %}?category=male{% if search_query %}&q={{ search_query|urlencode }}{% endif %}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors {% if category_filter == 'male' %}bg-slate-800 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                 <span>Boys' Hostels</span>
-                <span class="text-[10px] px-1.5 py-0.2 rounded-full {% if category_filter == 'male' %}bg-slate-700 text-slate-200{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ boys_count }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded-full {% if category_filter == 'male' %}bg-slate-700 text-slate-200{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ boys_count }}</span>
             </a>
             {% endif %}
 
             {% if not is_student or student_verified_eligibility == 'female' %}
-            <a href="{% url 'hostels:hostel_list' %}?category=female{% if search_query %}&q={{ search_query }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}"
-               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition-colors {% if category_filter == 'female' %}bg-slate-800 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
+            <a href="{% url 'hostels:hostel_list' %}?category=female{% if search_query %}&q={{ search_query|urlencode }}{% endif %}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}"
+               class="px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors {% if category_filter == 'female' %}bg-slate-800 text-white font-semibold{% else %}text-slate-600 hover:bg-slate-100{% endif %}">
                 <span>Girls' Hostels</span>
-                <span class="text-[10px] px-1.5 py-0.2 rounded-full {% if category_filter == 'female' %}bg-slate-700 text-slate-200{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ girls_count }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded-full {% if category_filter == 'female' %}bg-slate-700 text-slate-200{% else %}bg-slate-200 text-slate-700{% endif %} font-mono">{{ girls_count }}</span>
             </a>
             {% endif %}
         </div>
 
         <!-- Search Bar and Status Filter -->
-        <form method="get" class="flex flex-col sm:flex-row items-center gap-2.5">
+        <form method="get" class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
             {% if category_filter %}
             <input type="hidden" name="category" value="{{ category_filter }}">
             {% endif %}
 
             <div class="relative flex-1 w-full">
-                <input type="text" name="q" value="{{ search_query }}" placeholder="Search by hostel name or code (e.g. BH-01, GH-02)..." class="form-input text-xs pl-8">
+                <input type="text" name="q" value="{{ search_query }}" placeholder="Search by hostel name or code (e.g. BH-01, GH-02)..." class="form-input text-xs" style="padding-left: 2.125rem;">
                 <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-400">
                     <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
                 </div>
@@ -112,11 +112,11 @@
                 </select>
             </div>
 
-            <button type="submit" class="btn-secondary btn-sm w-full sm:w-auto">
+            <button type="submit" class="btn-secondary btn-sm w-full sm:w-auto whitespace-nowrap shrink-0">
                 Filter
             </button>
             {% if search_query or status_filter or category_filter %}
-            <a href="{% url 'hostels:hostel_list' %}" class="text-xs text-slate-500 hover:text-slate-800 transition-colors">
+            <a href="{% url 'hostels:hostel_list' %}" class="btn-secondary btn-sm w-full sm:w-auto text-center whitespace-nowrap shrink-0">
                 Clear
             </a>
             {% endif %}
@@ -124,9 +124,9 @@
     </div>
 
     <!-- Hostels Grid -->
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5 min-w-0">
         {% for hostel in hostels %}
-        <div class="card card-interactive flex flex-col justify-between overflow-hidden bg-white border border-slate-200 rounded-xl">
+        <div class="card card-interactive flex flex-col justify-between overflow-hidden bg-white border border-slate-200 rounded-xl min-w-0">
             <div>
                 <!-- Cover Image with "Illustrative photo" Badge -->
                 <div class="relative w-full h-40 bg-slate-100 overflow-hidden border-b border-slate-200">
@@ -145,19 +145,19 @@
                     {% endif %}
 
                     <!-- Illustrative Photo Badge -->
-                    <span class="absolute top-2.5 right-2.5 px-2 py-0.5 rounded text-[10px] font-medium bg-slate-900/80 text-white shadow-xs">
+                    <span class="absolute top-2.5 right-2.5 px-2 py-0.5 rounded text-[10px] font-medium bg-slate-900/80 text-white shadow-sm">
                         Illustrative photo
                     </span>
 
                     <!-- Category Pill Overlaid on Image Bottom Left -->
-                    <div class="absolute bottom-2.5 left-2.5 flex items-center gap-1.5">
-                        <span class="badge-neutral font-mono font-bold text-[10px] bg-white/90 shadow-2xs">{{ hostel.code }}</span>
+                    <div class="absolute bottom-2.5 left-2.5 right-2.5 flex flex-wrap items-center gap-1.5">
+                        <span class="badge-neutral font-mono font-bold text-[10px] bg-white/95 shadow-card">{{ hostel.code }}</span>
                         {% if hostel.resident_category == 'male' %}
-                        <span class="badge-category-boys bg-white/90 shadow-2xs">Boys' Hostel</span>
+                        <span class="badge-category-boys bg-white/95 shadow-card">Boys' Hostel</span>
                         {% elif hostel.resident_category == 'female' %}
-                        <span class="badge-category-girls bg-white/90 shadow-2xs">Girls' Hostel</span>
+                        <span class="badge-category-girls bg-white/95 shadow-card">Girls' Hostel</span>
                         {% else %}
-                        <span class="badge-neutral bg-white/90 shadow-2xs">{{ hostel.get_resident_category_display }}</span>
+                        <span class="badge-neutral bg-white/95 shadow-card">{{ hostel.get_resident_category_display }}</span>
                         {% endif %}
                     </div>
                 </div>
@@ -221,13 +221,13 @@
             </div>
 
             <!-- Footer Action Buttons -->
-            <div class="p-4 pt-0 flex items-center gap-2">
-                <a href="{% url 'hostels:hostel_detail' pk=hostel.id %}" class="btn-primary btn-sm flex-1 text-center justify-center text-xs">
-                    <span>View Rooms & Beds</span>
-                    <span>&rarr;</span>
+            <div class="p-4 sm:p-5 pt-0 flex items-center gap-2">
+                <a href="{% url 'hostels:hostel_detail' pk=hostel.id %}" class="btn-primary btn-sm flex-1 justify-center gap-1.5 text-xs whitespace-nowrap">
+                    <span>View Rooms &amp; Beds</span>
+                    <span aria-hidden="true">&rarr;</span>
                 </a>
                 {% if can_manage_inventory %}
-                <a href="{% url 'hostels:hostel_edit_builder' pk=hostel.id %}" class="btn-secondary btn-sm text-xs" title="Edit in Custom Hostel Builder">
+                <a href="{% url 'hostels:hostel_edit_builder' pk=hostel.id %}" class="btn-secondary btn-sm text-xs whitespace-nowrap shrink-0" title="Edit in Custom Hostel Builder">
                     Edit
                 </a>
                 {% endif %}

@@ -541,18 +541,147 @@ def get_student_dashboard_context(user: User) -> dict:
     }
 
 
-def get_warden_dashboard_context(user: User) -> dict:
-    from django.urls import reverse
-    from apps.exchange.models import ExchangeProposal, ExchangeRequest
-    from apps.exchange.selectors import (
-        get_approvals_queryset,
-        get_pending_approvals_count,
-        get_vacant_transfers_queryset,
-        get_pending_vacant_transfers_count,
+def get_hostels_with_dashboard_stats(
+    institution=None,
+    user=None,
+    *,
+    status_filter=None,
+    category_filter=None,
+    search_query=None,
+    include_floors: bool = False,
+) -> list[Hostel]:
+    """
+    Fetch hostels with active rooms, bed capacity, occupied, maintenance, and
+    available counts using 3 flat GROUP BY queries instead of 7 correlated subqueries.
+    """
+    qs = Hostel.objects.all().select_related("institution")
+
+    if institution:
+        qs = qs.filter(institution=institution)
+
+    if user and user.is_warden_role:
+        assigned_hostel_ids = get_warden_assigned_hostel_ids(user)
+        qs = qs.filter(id__in=assigned_hostel_ids)
+
+    if category_filter in [Hostel.ResidentCategory.MALE, Hostel.ResidentCategory.FEMALE]:
+        qs = qs.filter(resident_category=category_filter)
+    if status_filter:
+        qs = qs.filter(status=status_filter)
+    if search_query:
+        qs = qs.filter(
+            Q(name__icontains=search_query) | Q(code__icontains=search_query)
+        )
+
+    hostels = list(qs)
+    if not hostels:
+        return hostels
+
+    hostel_ids = [h.id for h in hostels]
+
+    floor_counts = (
+        dict(
+            Floor.objects.filter(
+                is_active=True,
+                block__is_active=True,
+                block__hostel_id__in=hostel_ids,
+            )
+            .values("block__hostel_id")
+            .annotate(c=Count("id"))
+            .values_list("block__hostel_id", "c")
+        )
+        if include_floors
+        else {}
     )
 
-    hostels_qs = get_hostel_queryset_with_stats(institution=user.institution, user=user)
-    hostels = list(hostels_qs)
+    room_counts = dict(
+        Room.objects.filter(
+            is_active=True,
+            floor__is_active=True,
+            floor__block__is_active=True,
+            floor__block__hostel_id__in=hostel_ids,
+        )
+        .values("floor__block__hostel_id")
+        .annotate(c=Count("id"))
+        .values_list("floor__block__hostel_id", "c")
+    )
+
+    bed_rows = (
+        Bed.objects.filter(
+            is_active=True,
+            room__is_active=True,
+            room__floor__is_active=True,
+            room__floor__block__is_active=True,
+            room__floor__block__hostel_id__in=hostel_ids,
+        )
+        .values("room__floor__block__hostel_id")
+        .annotate(
+            total_beds=Count("id"),
+            maintenance_beds=Count("id", filter=Q(operational_status=OperationalStatus.MAINTENANCE)),
+            in_service_beds=Count(
+                "id",
+                filter=Q(
+                    operational_status=OperationalStatus.IN_SERVICE,
+                    room__operational_status=OperationalStatus.IN_SERVICE,
+                    room__floor__block__hostel__status=Hostel.Status.ACTIVE,
+                ),
+            ),
+        )
+    )
+    bed_stats_by_hostel = {row["room__floor__block__hostel_id"]: row for row in bed_rows}
+
+    occ_rows = (
+        StudentOccupancy.objects.filter(
+            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            bed__is_active=True,
+            bed__room__is_active=True,
+            bed__room__floor__is_active=True,
+            bed__room__floor__block__is_active=True,
+            bed__room__floor__block__hostel_id__in=hostel_ids,
+        )
+        .values("bed__room__floor__block__hostel_id")
+        .annotate(
+            occupied_beds=Count("id"),
+            occupied_in_service=Count(
+                "id",
+                filter=Q(
+                    bed__operational_status=OperationalStatus.IN_SERVICE,
+                    bed__room__operational_status=OperationalStatus.IN_SERVICE,
+                    bed__room__floor__block__hostel__status=Hostel.Status.ACTIVE,
+                ),
+            ),
+        )
+    )
+    occ_stats_by_hostel = {row["bed__room__floor__block__hostel_id"]: row for row in occ_rows}
+
+    for h in hostels:
+        b_stat = bed_stats_by_hostel.get(h.id) or {}
+        o_stat = occ_stats_by_hostel.get(h.id) or {}
+        h.total_floors = floor_counts.get(h.id, 0)
+        h.total_rooms = room_counts.get(h.id, 0)
+        h.total_beds = b_stat.get("total_beds", 0)
+        h.maintenance_beds = b_stat.get("maintenance_beds", 0)
+        h.occupied_beds = o_stat.get("occupied_beds", 0)
+        in_service = b_stat.get("in_service_beds", 0)
+        occ_in_service = o_stat.get("occupied_in_service", 0)
+        h.available_beds = max(0, in_service - occ_in_service)
+        h.available_operational_beds = h.available_beds
+        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
+
+    return hostels
+
+
+def get_warden_dashboard_context(user: User) -> dict:
+    from django.db.models import Prefetch
+    from django.urls import reverse
+    from apps.core.models import AuditLog
+    from apps.exchange.models import ExchangeProposal, ExchangeRequest, ProposalParticipant
+    from apps.exchange.selectors import (
+        _get_approvals_base_queryset,
+        _get_vacant_transfers_base_queryset,
+        get_pending_approvals_count,
+    )
+
+    hostels = get_hostels_with_dashboard_stats(institution=user.institution, user=user)
 
     total_rooms = sum(h.total_rooms for h in hostels)
     total_beds = sum(h.total_beds for h in hostels)
@@ -560,43 +689,50 @@ def get_warden_dashboard_context(user: User) -> dict:
     available_beds = sum(h.available_beds for h in hostels)
     maintenance_beds = sum(h.maintenance_beds for h in hostels)
     occupancy_pct = round((occupied_beds / total_beds * 100), 1) if total_beds > 0 else 0
-
-    for h in hostels:
-        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
+    vacant_pct = round((available_beds / total_beds * 100), 1) if total_beds > 0 else 0
+    occupied_bar_pct = (
+        max(8, min(100, round((occupied_beds / total_beds) * 100)))
+        if total_beds > 0 and occupied_beds > 0
+        else 0
+    )
+    vacant_bar_pct = (
+        max(8, min(100, round((available_beds / total_beds) * 100)))
+        if total_beds > 0 and available_beds > 0
+        else 0
+    )
 
     assigned_hostel_ids = [h.id for h in hostels]
-    recent_occupancies = list(
-        StudentOccupancy.objects.filter(
-            bed__room__floor__block__hostel_id__in=assigned_hostel_ids,
-            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+    recent_occupancies = (
+        list(
+            StudentOccupancy.objects.filter(
+                bed__room__floor__block__hostel_id__in=assigned_hostel_ids,
+                status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            )
+            .select_related("student", "bed__room__floor__block__hostel", "bed__room")
+            .order_by("-created_at")[:10]
         )
-        .select_related("student", "bed__room__floor__block__hostel", "bed__room")
-        .order_by("-created_at")[:10]
+        if assigned_hostel_ids
+        else []
     )
 
     # Scoped reviews awaiting warden approval (same-hostel only)
-    pending_proposals_qs = get_approvals_queryset(user).filter(
+    pending_proposals_qs = _get_approvals_base_queryset(user).filter(
         status=ExchangeProposal.Status.PENDING_APPROVAL
     )
-    pending_transfers_qs = get_vacant_transfers_queryset(user).filter(
+    pending_transfers_qs = _get_vacant_transfers_base_queryset(user).filter(
         status=ExchangeRequest.Status.PENDING_APPROVAL
     )
-    pending_reviews_count = get_pending_approvals_count(user) + pending_transfers_qs.count()
+    pending_reviews_count = get_pending_approvals_count(user) + pending_transfers_qs.values("id").count()
 
+    ordered_participants_prefetch = Prefetch(
+        "participants",
+        queryset=ProposalParticipant.objects.select_related("student").order_by("sequence_order"),
+    )
     recent_proposals = list(
-        pending_proposals_qs.select_related("institution")
-        .prefetch_related(
-            "participants__student",
-            "participants__current_occupancy__bed__room__floor__block__hostel",
-            "participants__proposed_bed__room__floor__block__hostel",
-        )[:5]
+        pending_proposals_qs.prefetch_related(ordered_participants_prefetch).order_by("-created_at")[:5]
     )
     recent_transfers = list(
-        pending_transfers_qs.select_related(
-            "student",
-            "current_occupancy__bed__room__floor__block__hostel",
-            "preferred_bed__room__floor__block__hostel",
-        )[:5]
+        pending_transfers_qs.select_related("student").order_by("-submitted_at", "-created_at")[:5]
     )
 
     review_items = []
@@ -630,11 +766,43 @@ def get_warden_dashboard_context(user: User) -> dict:
             "request_type": "Vacant-bed Transfer",
             "status": "Pending Review",
             "url": reverse("exchange:transfer_approval_detail", kwargs={"pk": trans.id}),
-            "created_at": trans.created_at,
+            "created_at": trans.submitted_at or trans.created_at,
         })
 
     review_items.sort(key=lambda x: x["created_at"], reverse=True)
     recent_reviews = review_items[:5]
+
+    recent_activities = []
+    if assigned_hostel_ids:
+        audit_rows = list(
+            AuditLog.objects.filter(
+                institution_id=user.institution_id,
+                acting_user=user,
+                target_type__in=[
+                    "ExchangeProposal",
+                    "ExchangeRequest",
+                    "StudentOccupancy",
+                    "Bed",
+                    "TransferRecord",
+                ],
+            )
+            .only("action", "change_summary", "timestamp", "target_type")
+            .order_by("-timestamp")[:4]
+        )
+        for log in audit_rows:
+            action_upper = (log.action or "").upper()
+            if "APPROVED" in action_upper or "EXECUTED" in action_upper or "ASSIGNED" in action_upper:
+                tone = "success"
+            elif "REJECTED" in action_upper or "RELEASED" in action_upper:
+                tone = "warning"
+            else:
+                tone = "brand"
+            recent_activities.append({
+                "title": log.change_summary or log.action.replace("_", " ").title(),
+                "subtitle": log.action.replace("_", " ").title(),
+                "timestamp": log.timestamp,
+                "tone": tone,
+            })
 
     return {
         "hostels": hostels,
@@ -648,8 +816,12 @@ def get_warden_dashboard_context(user: User) -> dict:
         "available_operational_beds": available_beds,
         "maintenance_beds": maintenance_beds,
         "occupancy_pct": occupancy_pct,
+        "vacant_pct": vacant_pct,
+        "occupied_bar_pct": occupied_bar_pct,
+        "vacant_bar_pct": vacant_bar_pct,
         "pending_reviews_count": pending_reviews_count,
         "recent_reviews": recent_reviews,
+        "recent_activities": recent_activities,
         "recent_occupancies": recent_occupancies,
         "recent_allocations": recent_occupancies[:5],
     }
@@ -657,11 +829,10 @@ def get_warden_dashboard_context(user: User) -> dict:
 
 def get_chief_warden_dashboard_context(user: User) -> dict:
     from django.urls import reverse
-    from apps.exchange.selectors import get_approvals_queryset, get_pending_approvals_count
+    from apps.exchange.selectors import _get_approvals_base_queryset, get_pending_approvals_count
     from apps.exchange.models import ExchangeProposal
 
-    hostels_qs = get_hostel_queryset_with_stats(institution=user.institution)
-    hostels = list(hostels_qs)
+    hostels = get_hostels_with_dashboard_stats(institution=user.institution)
 
     total_hostels = len(hostels)
     total_rooms = sum(h.total_rooms for h in hostels)
@@ -671,23 +842,20 @@ def get_chief_warden_dashboard_context(user: User) -> dict:
     maintenance_beds = sum(h.maintenance_beds for h in hostels)
     occupancy_pct = round((occupied_beds / total_beds * 100), 1) if total_beds > 0 else 0
 
-    for h in hostels:
-        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
-
     # Cross-hostel proposals awaiting chief warden approval
-    cross_proposals_qs = get_approvals_queryset(user).filter(
+    cross_proposals_qs = _get_approvals_base_queryset(user).filter(
         status=ExchangeProposal.Status.PENDING_APPROVAL
     )
     cross_hostel_requests_count = get_pending_approvals_count(user)
 
     cross_hostel_reviews = []
     recent_cross_proposals = list(
-        cross_proposals_qs.select_related("institution")
-        .prefetch_related(
+        cross_proposals_qs.prefetch_related(
             "participants__student",
             "participants__current_occupancy__bed__room__floor__block__hostel",
             "participants__proposed_bed__room__floor__block__hostel",
-        )[:5]
+        )
+        .order_by("-created_at")[:5]
     )
     for prop in recent_cross_proposals:
         participants = list(prop.participants.all())
@@ -738,10 +906,61 @@ def get_chief_warden_dashboard_context(user: User) -> dict:
     }
 
 
+def _format_admin_policy_summary(institution) -> dict:
+    """Fetch live configured policy summary labels for Hostel Administrator dashboard."""
+    if not institution:
+        return {
+            "request_validity_days": None,
+            "cooling_off_days": None,
+            "max_cycle_length": None,
+            "proposal_acceptance_window_hours": None,
+            "request_validity_label": "Not configured",
+            "cooling_off_label": "Not configured",
+            "max_cycle_length_label": "Not configured",
+            "proposal_window_label": "Not configured",
+        }
+    from apps.exchange.eligibility import get_configured_policy_values
+    from apps.exchange.models import PolicyRule
+
+    vals = get_configured_policy_values(
+        institution,
+        keys=(
+            PolicyRule.Key.REQUEST_VALIDITY_DAYS,
+            PolicyRule.Key.COOLING_OFF_DAYS,
+            PolicyRule.Key.MAX_CYCLE_LENGTH,
+            PolicyRule.Key.PROPOSAL_ACCEPTANCE_WINDOW_HOURS,
+        ),
+    )
+
+    def _fmt_unit(raw_val, singular: str, plural: str) -> str:
+        if raw_val is None or raw_val == "":
+            return "Not configured"
+        try:
+            num = int(raw_val)
+            return f"{num} {singular if num == 1 else plural}"
+        except (TypeError, ValueError):
+            return str(raw_val)
+
+    req_days = vals.get(PolicyRule.Key.REQUEST_VALIDITY_DAYS)
+    cool_days = vals.get(PolicyRule.Key.COOLING_OFF_DAYS)
+    max_cycle = vals.get(PolicyRule.Key.MAX_CYCLE_LENGTH)
+    prop_hours = vals.get(PolicyRule.Key.PROPOSAL_ACCEPTANCE_WINDOW_HOURS)
+
+    return {
+        "request_validity_days": req_days,
+        "cooling_off_days": cool_days,
+        "max_cycle_length": max_cycle,
+        "proposal_acceptance_window_hours": prop_hours,
+        "request_validity_label": _fmt_unit(req_days, "day", "days"),
+        "cooling_off_label": _fmt_unit(cool_days, "day", "days"),
+        "max_cycle_length_label": _fmt_unit(max_cycle, "student", "students"),
+        "proposal_window_label": _fmt_unit(prop_hours, "hour", "hours"),
+    }
+
+
 def get_admin_dashboard_context(user: User) -> dict:
     institution = user.institution
-    hostels_qs = get_hostel_queryset_with_stats(institution=institution)
-    hostels = list(hostels_qs)
+    hostels = get_hostels_with_dashboard_stats(institution=institution)
 
     total_hostels = len(hostels)
     total_blocks = Block.objects.filter(hostel__institution=institution, is_active=True).count() if institution else Block.objects.filter(is_active=True).count()
@@ -760,9 +979,6 @@ def get_admin_dashboard_context(user: User) -> dict:
     primary_male_hostel = boys_hostels[0] if boys_hostels else (hostels[0] if hostels else None)
     primary_female_hostel = girls_hostels[0] if girls_hostels else None
 
-    for h in hostels:
-        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
-
     recent_occupancies_qs = (
         StudentOccupancy.objects.all()
         .select_related("student", "bed__room__floor__block__hostel")
@@ -770,6 +986,7 @@ def get_admin_dashboard_context(user: User) -> dict:
     if institution:
         recent_occupancies_qs = recent_occupancies_qs.filter(institution=institution)
     recent_occupancies = recent_occupancies_qs.order_by("-created_at")[:8]
+    policy_summary = _format_admin_policy_summary(institution)
 
     return {
         "hostels": hostels,
@@ -787,14 +1004,14 @@ def get_admin_dashboard_context(user: User) -> dict:
         "primary_male_hostel": primary_male_hostel,
         "primary_female_hostel": primary_female_hostel,
         "recent_occupancies": recent_occupancies,
+        **policy_summary,
     }
 
 
 def get_dean_dashboard_context(user: User) -> dict:
     """Read-only executive analytics for Dean."""
     institution = user.institution
-    hostels_qs = get_hostel_queryset_with_stats(institution=institution)
-    hostels = list(hostels_qs)
+    hostels = get_hostels_with_dashboard_stats(institution=institution)
 
     total_hostels = len(hostels)
     total_rooms = sum(h.total_rooms for h in hostels)
@@ -803,9 +1020,6 @@ def get_dean_dashboard_context(user: User) -> dict:
     available_beds = sum(h.available_beds for h in hostels)
     maintenance_beds = sum(h.maintenance_beds for h in hostels)
     occupancy_pct = round((occupied_beds / total_beds * 100), 1) if total_beds > 0 else 0
-
-    for h in hostels:
-        h.occupancy_rate = round((h.occupied_beds / h.total_beds * 100), 1) if h.total_beds > 0 else 0
 
     return {
         "hostels": hostels,
@@ -818,3 +1032,165 @@ def get_dean_dashboard_context(user: User) -> dict:
         "maintenance_beds": maintenance_beds,
         "occupancy_pct": occupancy_pct,
     }
+
+
+def _aggregate_capacity_totals(*, institution=None, assigned_hostel_ids=None) -> dict:
+    """Compute scalar room, bed, occupied, and available counts without per-hostel lists."""
+    hostel_filter = Q()
+    if institution:
+        hostel_filter &= Q(institution=institution)
+    if assigned_hostel_ids is not None:
+        if not assigned_hostel_ids:
+            return {
+                "total_hostels": 0,
+                "total_rooms": 0,
+                "total_beds": 0,
+                "occupied_beds": 0,
+                "available_beds": 0,
+                "occupancy_pct": 0,
+            }
+        hostel_filter &= Q(id__in=assigned_hostel_ids)
+
+    total_hostels = Hostel.objects.filter(hostel_filter).count()
+    if total_hostels == 0:
+        return {
+            "total_hostels": 0,
+            "total_rooms": 0,
+            "total_beds": 0,
+            "occupied_beds": 0,
+            "available_beds": 0,
+            "occupancy_pct": 0,
+        }
+
+    room_hostel_filter = Q(
+        is_active=True,
+        floor__is_active=True,
+        floor__block__is_active=True,
+    )
+    bed_hostel_filter = Q(
+        is_active=True,
+        room__is_active=True,
+        room__floor__is_active=True,
+        room__floor__block__is_active=True,
+    )
+    occ_hostel_filter = Q(
+        status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        bed__is_active=True,
+        bed__room__is_active=True,
+        bed__room__floor__is_active=True,
+        bed__room__floor__block__is_active=True,
+    )
+    if institution:
+        room_hostel_filter &= Q(floor__block__hostel__institution=institution)
+        bed_hostel_filter &= Q(room__floor__block__hostel__institution=institution)
+        occ_hostel_filter &= Q(bed__room__floor__block__hostel__institution=institution)
+    if assigned_hostel_ids is not None:
+        room_hostel_filter &= Q(floor__block__hostel_id__in=assigned_hostel_ids)
+        bed_hostel_filter &= Q(room__floor__block__hostel_id__in=assigned_hostel_ids)
+        occ_hostel_filter &= Q(bed__room__floor__block__hostel_id__in=assigned_hostel_ids)
+
+    total_rooms = Room.objects.filter(room_hostel_filter).count()
+    bed_agg = Bed.objects.filter(bed_hostel_filter).aggregate(
+        total_beds=Count("id"),
+        in_service_beds=Count(
+            "id",
+            filter=Q(
+                operational_status=OperationalStatus.IN_SERVICE,
+                room__operational_status=OperationalStatus.IN_SERVICE,
+                room__floor__block__hostel__status=Hostel.Status.ACTIVE,
+            ),
+        ),
+    )
+    occ_agg = StudentOccupancy.objects.filter(occ_hostel_filter).aggregate(
+        occupied_beds=Count("id"),
+        occupied_in_service=Count(
+            "id",
+            filter=Q(
+                bed__operational_status=OperationalStatus.IN_SERVICE,
+                bed__room__operational_status=OperationalStatus.IN_SERVICE,
+                bed__room__floor__block__hostel__status=Hostel.Status.ACTIVE,
+            ),
+        ),
+    )
+
+    total_beds = bed_agg["total_beds"] or 0
+    occupied_beds = occ_agg["occupied_beds"] or 0
+    in_service = bed_agg["in_service_beds"] or 0
+    occ_in_service = occ_agg["occupied_in_service"] or 0
+    available_beds = max(0, in_service - occ_in_service)
+    occupancy_pct = round((occupied_beds / total_beds * 100), 1) if total_beds > 0 else 0
+
+    return {
+        "total_hostels": total_hostels,
+        "total_rooms": total_rooms,
+        "total_beds": total_beds,
+        "occupied_beds": occupied_beds,
+        "available_beds": available_beds,
+        "occupancy_pct": occupancy_pct,
+    }
+
+
+def get_role_dashboard_stats(user: User) -> dict:
+    """Lightweight metrics-only stats helper for /dashboard/api/stats/ across staff roles."""
+    from apps.accounts.selectors import get_pending_eligibility_count
+    from apps.exchange.models import ExchangeRequest
+    from apps.exchange.selectors import (
+        _get_vacant_transfers_base_queryset,
+        get_pending_approvals_count,
+    )
+
+    if user.is_warden_role:
+        assigned_hostel_ids = get_warden_assigned_hostel_ids(user)
+        cap = _aggregate_capacity_totals(
+            institution=user.institution,
+            assigned_hostel_ids=assigned_hostel_ids,
+        )
+        pending_transfers = (
+            _get_vacant_transfers_base_queryset(user)
+            .filter(status=ExchangeRequest.Status.PENDING_APPROVAL)
+            .count()
+        )
+        return {
+            "vacant_beds": cap["available_beds"],
+            "pending_reviews_count": get_pending_approvals_count(user) + pending_transfers,
+            "occupied_beds": cap["occupied_beds"],
+            "occupancy_pct": cap["occupancy_pct"],
+            "total_beds": cap["total_beds"],
+            "total_rooms": cap["total_rooms"],
+        }
+
+    cap = _aggregate_capacity_totals(institution=user.institution)
+    if user.is_chief_warden_role:
+        return {
+            "total_hostels": cap["total_hostels"],
+            "total_beds": cap["total_beds"],
+            "occupied_beds": cap["occupied_beds"],
+            "available_beds": cap["available_beds"],
+            "occupancy_pct": cap["occupancy_pct"],
+            "cross_hostel_requests_count": get_pending_approvals_count(user),
+        }
+    if user.is_hostel_admin_role:
+        policy_summary = _format_admin_policy_summary(user.institution)
+        return {
+            "total_hostels": cap["total_hostels"],
+            "total_rooms": cap["total_rooms"],
+            "total_beds": cap["total_beds"],
+            "occupied_beds": cap["occupied_beds"],
+            "available_beds": cap["available_beds"],
+            "occupancy_pct": cap["occupancy_pct"],
+            "pending_eligibility_count": get_pending_eligibility_count(user.institution),
+            "request_validity_label": policy_summary["request_validity_label"],
+            "cooling_off_label": policy_summary["cooling_off_label"],
+            "max_cycle_length_label": policy_summary["max_cycle_length_label"],
+            "proposal_window_label": policy_summary["proposal_window_label"],
+        }
+    if user.is_dean_role:
+        return {
+            "total_hostels": cap["total_hostels"],
+            "total_rooms": cap["total_rooms"],
+            "total_beds": cap["total_beds"],
+            "occupied_beds": cap["occupied_beds"],
+            "available_beds": cap["available_beds"],
+            "occupancy_pct": cap["occupancy_pct"],
+        }
+    return {}

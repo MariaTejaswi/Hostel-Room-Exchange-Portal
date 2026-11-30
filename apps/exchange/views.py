@@ -133,47 +133,64 @@ def _bed_browser_context(request, student, form, instance=None):
             .first()
         )
 
-    hostels = get_eligible_hostels_for_exchange(student)
+    hostels = list(get_eligible_hostels_for_exchange(student))
     selected_hostel_id = (
         request.GET.get("hostel_id")
         or (selected_bed.room.floor.block.hostel_id if selected_bed else None)
         or (getattr(instance, "preferred_hostel_id", None) if instance else None)
     )
-    selected_hostel = hostels.filter(id=selected_hostel_id).first() if selected_hostel_id else None
-    if not selected_hostel and hostels.exists():
-        selected_hostel = hostels.first()
+    selected_hostel = (
+        next((h for h in hostels if str(h.id) == str(selected_hostel_id)), None)
+        if selected_hostel_id
+        else None
+    )
+    if not selected_hostel and hostels:
+        selected_hostel = hostels[0]
 
     blocks = (
-        get_eligible_blocks_for_hostel(student, selected_hostel.id)
+        list(get_eligible_blocks_for_hostel(student, selected_hostel.id))
         if selected_hostel
-        else Block.objects.none()
+        else []
     )
     selected_block_id = (
         request.GET.get("block_id")
         or (selected_bed.room.floor.block_id if selected_bed else None)
         or (getattr(instance, "preferred_block_id", None) if instance else None)
     )
-    selected_block = blocks.filter(id=selected_block_id).first() if selected_block_id else None
-    if not selected_block and blocks.exists():
-        selected_block = blocks.first()
+    selected_block = (
+        next((b for b in blocks if str(b.id) == str(selected_block_id)), None)
+        if selected_block_id
+        else None
+    )
+    if not selected_block and blocks:
+        selected_block = blocks[0]
 
     floors = (
-        get_eligible_floors_for_block(student, selected_block.id)
+        list(get_eligible_floors_for_block(student, selected_block.id))
         if selected_block
-        else Floor.objects.none()
+        else []
     )
     selected_floor_id = (
         request.GET.get("floor_id")
         or (selected_bed.room.floor_id if selected_bed else None)
         or (getattr(instance, "preferred_floor_id", None) if instance else None)
     )
-    selected_floor = floors.filter(id=selected_floor_id).first() if selected_floor_id else None
-    if not selected_floor and floors.exists():
-        selected_floor = floors.first()
+    selected_floor = (
+        next((f for f in floors if str(f.id) == str(selected_floor_id)), None)
+        if selected_floor_id
+        else None
+    )
+    if not selected_floor and floors:
+        selected_floor = floors[0]
 
+    current_bed_id = current_occupancy.bed_id if current_occupancy else None
     room_summaries = []
     if selected_floor:
-        room_summaries = get_floor_room_summaries_for_exchange(student, selected_floor.id)
+        room_summaries = get_floor_room_summaries_for_exchange(
+            student,
+            selected_floor.id,
+            current_bed_id=current_bed_id,
+        )
 
     selected_room_id = request.GET.get("room_id")
     if not selected_room_id and selected_bed:
@@ -183,30 +200,17 @@ def _bed_browser_context(request, student, form, instance=None):
 
     initial_room_details = None
     if selected_room_id:
-        initial_room_details = get_room_bed_details_for_exchange(student, selected_room_id)
+        initial_room_details = get_room_bed_details_for_exchange(
+            student,
+            selected_room_id,
+            current_bed_id=current_bed_id,
+        )
 
     initial_mode = "specific_bed"
     if instance and not instance.preferred_bed and (
         instance.preferred_hostel or instance.preferred_room_type or instance.preferred_occupancy_category
     ):
         initial_mode = "preferences"
-
-    browser_rooms = []
-    for r in room_summaries:
-        room_obj = Room.objects.filter(id=r["id"]).select_related("floor__block__hostel").first()
-        room_detail = get_room_bed_details_for_exchange(student, r["id"]) or {}
-        beds_data = []
-        for b in room_detail.get("beds", []):
-            bed_obj = Bed.objects.filter(id=b["id"]).first()
-            beds_data.append({
-                "bed": bed_obj,
-                "occupied": b["is_occupied"],
-                "unavailable": not b["selectable"] and not b["is_current"],
-                "selectable": b["selectable"],
-                "selected": selected_bed and str(b["id"]) == str(selected_bed.id),
-                "current": b["is_current"],
-            })
-        browser_rooms.append({"room": room_obj, "beds": beds_data})
 
     return {
         "current_occupancy": current_occupancy,
@@ -222,7 +226,6 @@ def _bed_browser_context(request, student, form, instance=None):
         "selected_bed_id": str(selected_bed.id) if selected_bed else "",
         "initial_room_details": initial_room_details,
         "initial_mode": initial_mode,
-        "browser_rooms": browser_rooms,
     }
 
 

@@ -377,3 +377,24 @@ def test_allocation_service_enforces_authoritative_eligibility(institution, admi
     assert occ.id is not None
     assert occ.student == male_student
     assert occ.bed == male_bed
+
+
+@pytest.mark.django_db
+def test_hostel_explorer_list_and_detail_rendering_and_links(client, warden_user, hostel_setup):
+    """Verify Hostel Explorer computes total_floors, builds valid category tab links, and renders clickable bed tiles."""
+    client.force_login(warden_user)
+
+    resp_list = client.get("/hostels/?status=active")
+    assert resp_list.status_code == 200
+    list_html = resp_list.content.decode()
+    assert "/hostels/&status=" not in list_html
+    assert "/hostels/?status=active" in list_html
+    assert resp_list.context["hostels"][0].total_floors == 1
+
+    hostel_id = hostel_setup["hostel"].id
+    resp_detail = client.get(f"/hostels/{hostel_id}/")
+    assert resp_detail.status_code == 200
+    detail_html = resp_detail.content.decode()
+    assert 'onclick="selectBedFromEl(this)"' in detail_html
+    assert "{% include" not in detail_html
+

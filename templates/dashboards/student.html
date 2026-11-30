@@ -79,10 +79,13 @@
             <!-- Campus Image Preview with Action Button -->
             <div class="relative rounded-xl overflow-hidden border border-[#E8DED4] shadow-xs w-full lg:w-72 h-36 shrink-0 group">
                 <img
-                    src="{% static 'images/login/roomloop-campus.jpg' %}"
+                    src="{% static 'images/login/roomloop-campus-mobile.webp' %}"
                     alt="Campus Courtyard"
+                    width="480"
+                    height="320"
                     class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    loading="lazy"
+                    loading="eager"
+                    decoding="async"
                 >
                 <div class="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex items-end p-3">
                     {% if current_occupancy %}
@@ -449,7 +452,7 @@
                     <span class="text-[10px] font-mono bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4] px-2 py-0.5 rounded-md font-bold shrink-0">{{ hostel.code }}</span>
                 </div>
                 <div class="text-xs text-[#8A7B72] flex items-center justify-between">
-                    <span>{{ hostel.blocks.count }} Block{{ hostel.blocks.count|pluralize }}</span>
+                    <span>{{ hostel.blocks_count }} Block{{ hostel.blocks_count|pluralize }}</span>
                 </div>
             </div>
             {% endfor %}

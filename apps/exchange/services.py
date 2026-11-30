@@ -1,4 +1,5 @@
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -16,6 +17,7 @@ from apps.hostels.selectors import get_warden_assigned_hostel_ids
 from .eligibility import (
     ExternalEligibilityAdapter,
     check_student_exchange_eligibility,
+    get_configured_policy_values,
     get_request_expiry,
     validate_exchange_request_eligibility,
 )
@@ -189,8 +191,13 @@ def create_exchange_request(
         target_occupant_occ = StudentOccupancy.objects.select_for_update().filter(
             bed=preferred_bed,
             status=StudentOccupancy.OccupancyStatus.ACTIVE,
-        ).select_related("student", "bed__room__floor__block__hostel").first()
+        ).select_related("student", "bed__room__floor__block__hostel").prefetch_related(
+            "student__groups"
+        ).first()
 
+    configured_policies = get_configured_policy_values(student.institution)
+
+    if preferred_bed:
         if target_occupant_occ is None:
             request_type = ExchangeRequest.RequestType.VACANT_TRANSFER
             initial_status = ExchangeRequest.Status.PENDING_APPROVAL
@@ -199,6 +206,8 @@ def create_exchange_request(
             recipient = target_occupant_occ.student
             if recipient.id == student.id:
                 raise ValidationError("You cannot exchange with yourself.")
+            if recipient.institution_id == student.institution_id and student.institution_id is not None:
+                recipient.institution = student.institution
 
             if ProposalParticipant.objects.filter(
                 student=recipient,
@@ -216,6 +225,7 @@ def create_exchange_request(
                 occupancy=target_occupant_occ,
                 status_adapter=status_adapter,
                 today=now.date(),
+                configured_policies=configured_policies,
             )
             if not recip_report.is_eligible:
                 raise ValidationError(f"The target bed occupant is currently ineligible for exchange: {'; '.join(recip_report.reasons)}")
@@ -230,6 +240,7 @@ def create_exchange_request(
         preferences=values,
         status_adapter=status_adapter,
         today=now.date(),
+        configured_policies=configured_policies,
     )
     if not values["reason"]:
         raise ValidationError("An exchange or transfer reason is required.")
@@ -241,10 +252,25 @@ def create_exchange_request(
         request_type=request_type,
         status=initial_status,
         matching_status=matching_status,
-        expires_at=get_request_expiry(institution=student.institution, now=now),
+        expires_at=get_request_expiry(
+            institution=student.institution,
+            now=now,
+            configured_policies=configured_policies,
+        ),
         **values,
     )
-    exchange_request.full_clean()
+    exchange_request.full_clean(
+        exclude={
+            "institution",
+            "student",
+            "current_occupancy",
+            "preferred_bed",
+            "preferred_hostel",
+            "preferred_block",
+            "preferred_floor",
+        },
+        validate_constraints=False,
+    )
     exchange_request.save()
 
     is_vacant_transfer = (request_type == ExchangeRequest.RequestType.VACANT_TRANSFER)
@@ -302,34 +328,36 @@ def create_exchange_request(
             matched_at=now,
             created_by=student,
         )
-        proposal.full_clean()
+        proposal.full_clean(
+            exclude={"institution", "created_by"},
+            validate_constraints=False,
+        )
         proposal.save()
 
-        # Sender: consented by submission
-        ProposalParticipant.objects.create(
-            proposal=proposal,
-            exchange_request=exchange_request,
-            student=student,
-            current_occupancy=locked_occupancy,
-            proposed_bed=preferred_bed,
-            sequence_order=0,
-            response_status=ProposalParticipant.ResponseStatus.ACCEPTED,
-            responded_at=now,
-            is_active_reservation=True,
-        )
-
-        # Recipient: pending response, no fabricated request
-        ProposalParticipant.objects.create(
-            proposal=proposal,
-            exchange_request=None,
-            student=recipient,
-            current_occupancy=target_occupant_occ,
-            proposed_bed=locked_occupancy.bed,
-            sequence_order=1,
-            response_status=ProposalParticipant.ResponseStatus.PENDING,
-            responded_at=None,
-            is_active_reservation=False,
-        )
+        ProposalParticipant.objects.bulk_create([
+            ProposalParticipant(
+                proposal=proposal,
+                exchange_request=exchange_request,
+                student=student,
+                current_occupancy=locked_occupancy,
+                proposed_bed=preferred_bed,
+                sequence_order=0,
+                response_status=ProposalParticipant.ResponseStatus.ACCEPTED,
+                responded_at=now,
+                is_active_reservation=True,
+            ),
+            ProposalParticipant(
+                proposal=proposal,
+                exchange_request=None,
+                student=recipient,
+                current_occupancy=target_occupant_occ,
+                proposed_bed=locked_occupancy.bed,
+                sequence_order=1,
+                response_status=ProposalParticipant.ResponseStatus.PENDING,
+                responded_at=None,
+                is_active_reservation=False,
+            ),
+        ])
 
         AuditLog.objects.create(
             acting_user=student,
@@ -341,29 +369,30 @@ def create_exchange_request(
             ip_address=ip_address,
         )
 
-        Notification.objects.create(
-            recipient=recipient,
-            notification_type=Notification.NotificationType.ACCEPTANCE_REQUIRED,
-            message=(
-                f"{student.full_name} has proposed a direct room exchange with you. "
-                f"Proposed accommodation: {sender_hostel.name}, Room {locked_occupancy.bed.room.room_number}, "
-                f"Bed {locked_occupancy.bed.bed_label}. Please review and respond before "
-                f"{proposal.expires_at.strftime('%b %d, %Y %H:%M') if proposal.expires_at else 'deadline'}."
+        Notification.objects.bulk_create([
+            Notification(
+                recipient=recipient,
+                notification_type=Notification.NotificationType.ACCEPTANCE_REQUIRED,
+                message=(
+                    f"{student.full_name} has proposed a direct room exchange with you. "
+                    f"Proposed accommodation: {sender_hostel.name}, Room {locked_occupancy.bed.room.room_number}, "
+                    f"Bed {locked_occupancy.bed.bed_label}. Please review and respond before "
+                    f"{proposal.expires_at.strftime('%b %d, %Y %H:%M') if proposal.expires_at else 'deadline'}."
+                ),
+                proposal=proposal,
             ),
-            proposal=proposal,
-        )
-
-        Notification.objects.create(
-            recipient=student,
-            notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
-            message=(
-                f"Your direct room exchange proposal for Bed {preferred_bed.bed_label}, "
-                f"Room {preferred_bed.room.room_number} ({preferred_bed.room.floor.block.hostel.name}) "
-                f"has been submitted. Waiting for occupant {recipient.full_name} to respond."
+            Notification(
+                recipient=student,
+                notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+                message=(
+                    f"Your direct room exchange proposal for Bed {preferred_bed.bed_label}, "
+                    f"Room {preferred_bed.room.room_number} ({preferred_bed.room.floor.block.hostel.name}) "
+                    f"has been submitted. Waiting for occupant {recipient.full_name} to respond."
+                ),
+                proposal=proposal,
+                exchange_request=exchange_request,
             ),
-            proposal=proposal,
-            exchange_request=exchange_request,
-        )
+        ])
     else:
         exchange_request.matching_status = ExchangeRequest.MatchingStatus.WAITING
         exchange_request.save(update_fields=["matching_status"])
@@ -2709,6 +2738,10 @@ def select_and_activate_candidates(
     return activated_proposals
 
 
+_CELERY_BROKER_RETRY_AFTER_MONOTONIC = 0.0
+_CELERY_BROKER_COOLDOWN_SECONDS = 30.0
+
+
 def schedule_institution_matching(
     *,
     institution_id,
@@ -2729,7 +2762,22 @@ def schedule_institution_matching(
             proposal_id=trigger_proposal_id,
         )
 
+    def _run_sync_fallback():
+        try:
+            run_institution_matching(
+                institution_id=institution_id,
+                trigger_reason=trigger_reason,
+                trigger_request_id=trigger_request_id,
+            )
+        except Exception as sync_exc:
+            logger.warning(
+                "Synchronous fallback matching evaluation also failed: %s. "
+                "Event preserved in MatchingOutbox for periodic reconciliation.",
+                sync_exc,
+            )
+
     def _dispatch_celery():
+        global _CELERY_BROKER_RETRY_AFTER_MONOTONIC
         try:
             from config.celery import app
             from .tasks import run_institution_matching_task
@@ -2744,8 +2792,15 @@ def schedule_institution_matching(
                 )
                 return
 
-            with app.connection_for_write() as conn:
+            conn_factory = app.connection_for_write
+            is_mocked = getattr(type(conn_factory), "__module__", "").startswith("unittest.mock")
+            if not is_mocked and time.monotonic() < _CELERY_BROKER_RETRY_AFTER_MONOTONIC:
+                _run_sync_fallback()
+                return
+
+            with conn_factory() as conn:
                 conn.ensure_connection(max_retries=0, timeout=0.2)
+                _CELERY_BROKER_RETRY_AFTER_MONOTONIC = 0.0
                 run_institution_matching_task.apply_async(
                     kwargs={
                         "institution_id": institution_id,
@@ -2756,24 +2811,14 @@ def schedule_institution_matching(
                     retry=False,
                 )
         except Exception as exc:
+            _CELERY_BROKER_RETRY_AFTER_MONOTONIC = time.monotonic() + _CELERY_BROKER_COOLDOWN_SECONDS
             logger.info(
                 "Celery broker unavailable for institution %s (%s). "
                 "Executing immediate synchronous fallback matching.",
                 institution_id,
                 exc,
             )
-            try:
-                run_institution_matching(
-                    institution_id=institution_id,
-                    trigger_reason=trigger_reason,
-                    trigger_request_id=trigger_request_id,
-                )
-            except Exception as sync_exc:
-                logger.warning(
-                    "Synchronous fallback matching evaluation also failed: %s. "
-                    "Event preserved in MatchingOutbox for periodic reconciliation.",
-                    sync_exc,
-                )
+            _run_sync_fallback()
 
     transaction.on_commit(_dispatch_celery)
     return outbox

@@ -370,3 +370,26 @@ def test_exchange_request_broker_failure_resilience_and_fail_fast(
         institution=student_user.institution,
         event_type="request_created",
     ).exists()
+
+
+@pytest.mark.django_db
+def test_request_create_browsing_status_bar_is_static(
+    client, student_user, hostel_setup, warden_user
+):
+    """Browsing / Target Bed status bar must render statically without sticky/floating positioning."""
+    _occupy(student_user, hostel_setup, warden_user)
+    client.force_login(student_user)
+
+    response = client.get(reverse("exchange:request_create"))
+    assert response.status_code == 200
+    html = response.content.decode("utf-8")
+
+    assert 'id="sticky-selection-bar"' in html
+    assert 'style="position: static;"' in html
+    assert 'class="static ' in html
+    assert "sticky top-14 z-20" not in html
+    assert "Browsing:" in html
+    assert "Target Bed:" in html
+    assert 'id="sticky-location-label"' in html
+    assert 'id="sticky-bed-badge"' in html
+    assert "None selected" in html
