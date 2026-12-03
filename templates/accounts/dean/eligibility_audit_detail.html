@@ -1,0 +1,91 @@
+{% extends 'layouts/dashboard_base.html' %}
+{% load static %}
+
+{% block title %}Eligibility Audit Detail — RoomLoop{% endblock %}
+{% block breadcrumb_current %}Audit Detail{% endblock %}
+
+{% block breadcrumbs %}
+<a href="{% url 'accounts:dean_eligibility_audit_list' %}" class="text-[#8A7B72] hover:text-[#702C3B] font-medium transition-colors">Eligibility Oversight</a>
+<span class="text-[#E8DED4]">/</span>
+<span class="text-[#35251F] font-semibold truncate">Audit Record</span>
+{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto space-y-6" style="color: #49372F;">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[#E8DED4]">
+        <div>
+            <div class="flex items-center gap-2">
+                <span class="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4]">Immutable Audit Record</span>
+                <span class="text-[11px] font-semibold text-[#8A7B72] bg-white px-2 py-0.5 rounded border border-[#E8DED4]">Read-only</span>
+            </div>
+            <h1 class="text-2xl font-bold text-[#35251F] mt-1 tracking-tight">Student Eligibility Change Detail</h1>
+        </div>
+        <div class="flex items-center gap-2">
+            <a href="{% url 'accounts:student_detail' pk=audit_entry.student.id %}" class="btn-secondary btn-sm">Student Profile</a>
+            <a href="{% url 'accounts:dean_eligibility_audit_list' %}" class="btn-secondary btn-sm">&larr; All Audits</a>
+        </div>
+    </div>
+
+    <div class="card p-6 border border-[#E8DED4] bg-white rounded-2xl shadow-2xs space-y-6">
+        <dl class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72]">Student</dt>
+                <dd class="mt-1 text-sm font-bold text-[#35251F]">{{ audit_entry.student.full_name }}</dd>
+                <dd class="text-[11px] font-mono text-[#702C3B] mt-0.5">{{ audit_entry.student.registration_number|default:audit_entry.student.email }}</dd>
+            </div>
+            <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72]">Hostel Context at Time of Update</dt>
+                <dd class="mt-1 text-sm font-bold text-[#35251F]">
+                    {% if audit_entry.hostel %}{{ audit_entry.hostel.name }} ({{ audit_entry.hostel.code }}){% else %}Unallocated at event time{% endif %}
+                </dd>
+            </div>
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Field Changed</dt>
+                <dd class="mt-1 text-sm font-semibold text-[#35251F]">{{ audit_entry.get_field_changed_display }}</dd>
+            </div>
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Source &amp; Timestamp</dt>
+                <dd class="mt-1 text-sm font-semibold text-[#35251F]">{{ audit_entry.get_source_display }} &bull; {{ audit_entry.timestamp|date:"M d, Y H:i:s" }}</dd>
+            </div>
+            <div class="sm:col-span-2 p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-4">
+                <div>
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72] block">Previous Value</span>
+                    <span class="font-mono text-sm font-semibold text-slate-700">{{ audit_entry.previous_value|default:"—" }}</span>
+                </div>
+                <span class="text-slate-400 font-bold text-base">&rarr;</span>
+                <div>
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72] block">New Value</span>
+                    <span class="font-mono text-sm font-bold text-[#702C3B]">{{ audit_entry.new_value|default:"—" }}</span>
+                </div>
+            </div>
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Updating Authority (Recorded Identity)</dt>
+                <dd class="mt-1 text-sm font-semibold text-[#35251F]">{{ audit_entry.acting_user_name|default:"System Initialization" }}</dd>
+                {% if audit_entry.acting_user_email %}
+                <dd class="text-[11px] font-mono text-[#8A7B72]">{{ audit_entry.acting_user_email }}</dd>
+                {% endif %}
+            </div>
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Stored Authority Role (At Event Time)</dt>
+                <dd class="mt-1 text-sm font-semibold text-[#702C3B]">{{ audit_entry.acting_role }}</dd>
+            </div>
+            <div class="sm:col-span-2 p-4 rounded-xl bg-[#FAF4EB]/60 border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#702C3B] mb-1">Recorded Reason / Staff Reference</dt>
+                <dd class="text-xs text-[#35251F] leading-relaxed break-words">{{ audit_entry.change_reason }}</dd>
+            </div>
+            {% if audit_entry.batch_id %}
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Batch Identifier</dt>
+                <dd class="mt-1 text-xs font-mono text-[#35251F]">{{ audit_entry.batch_id }}</dd>
+            </div>
+            {% endif %}
+            {% if audit_entry.ip_address %}
+            <div>
+                <dt class="font-medium text-[#8A7B72]">Source IP</dt>
+                <dd class="mt-1 text-xs font-mono text-[#35251F]">{{ audit_entry.ip_address }}</dd>
+            </div>
+            {% endif %}
+        </dl>
+    </div>
+</div>
+{% endblock %}

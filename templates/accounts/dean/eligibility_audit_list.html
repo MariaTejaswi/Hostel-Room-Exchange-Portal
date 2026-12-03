@@ -1,0 +1,148 @@
+{% extends 'layouts/dashboard_base.html' %}
+{% load static %}
+
+{% block title %}Eligibility Oversight Audit Log — RoomLoop{% endblock %}
+{% block breadcrumb_current %}Eligibility Oversight{% endblock %}
+
+{% block content %}
+<div class="space-y-6 max-w-7xl mx-auto min-w-0" style="color: #49372F;">
+    <!-- Header -->
+    <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 pb-3 border-b border-[#E8DED4]">
+        <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4]">Dean Oversight</span>
+                <span class="text-[11px] font-semibold text-[#8A7B72] bg-white px-2 py-0.5 rounded border border-[#E8DED4]">Read-only</span>
+            </div>
+            <h1 class="text-2xl font-bold text-[#35251F] mt-1.5 tracking-tight">Student Fee &amp; Disciplinary Audit Log</h1>
+            <p class="text-xs sm:text-sm text-[#8A7B72] mt-1">Institution-wide oversight of all fee clearance and disciplinary hold changes across {{ current_institution.name|default:"the university" }}.</p>
+        </div>
+        <a href="{% url 'accounts:dashboard_dean' %}" class="btn-secondary btn-sm self-start sm:self-end">&larr; Dean Console</a>
+    </div>
+
+    <!-- Filter Card -->
+    <section class="card p-4 sm:p-5 border border-[#E8DED4] bg-white rounded-xl" aria-labelledby="dean-audit-filters-heading">
+        <h2 id="dean-audit-filters-heading" class="text-sm font-bold text-[#35251F] mb-3">Filter Audit History</h2>
+        {% if filter_error %}
+        <div class="mb-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">{{ filter_error }}</div>
+        {% endif %}
+        <form method="get" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+            <div class="lg:col-span-2">
+                <label for="filter_q" class="block text-[11px] font-bold text-[#35251F] mb-1">Student (Name, Roll No, Email)</label>
+                <input type="text" id="filter_q" name="q" value="{{ student_query }}" placeholder="Search student..." class="form-input text-xs">
+            </div>
+            <div>
+                <label for="filter_hostel" class="block text-[11px] font-bold text-[#35251F] mb-1">Hostel</label>
+                <select id="filter_hostel" name="hostel" class="form-select text-xs">
+                    <option value="">All Hostels</option>
+                    {% for h in hostels %}
+                    <option value="{{ h.id }}" {% if hostel_filter == h.id|stringformat:"s" %}selected{% endif %}>{{ h.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="filter_field" class="block text-[11px] font-bold text-[#35251F] mb-1">Change Type</label>
+                <select id="filter_field" name="field_changed" class="form-select text-xs">
+                    <option value="">All Change Types</option>
+                    {% for val, label in field_choices %}
+                    <option value="{{ val }}" {% if field_changed == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="filter_start" class="block text-[11px] font-bold text-[#35251F] mb-1">Start Date</label>
+                <input type="date" id="filter_start" name="start_date" value="{{ start_date_str }}" class="form-input text-xs">
+            </div>
+            <div>
+                <label for="filter_end" class="block text-[11px] font-bold text-[#35251F] mb-1">End Date</label>
+                <input type="date" id="filter_end" name="end_date" value="{{ end_date_str }}" class="form-input text-xs">
+            </div>
+            <div>
+                <label for="filter_source" class="block text-[11px] font-bold text-[#35251F] mb-1">Source</label>
+                <select id="filter_source" name="source" class="form-select text-xs">
+                    <option value="">All Sources</option>
+                    {% for val, label in source_choices %}
+                    <option value="{{ val }}" {% if source_filter == val %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="lg:col-span-5 flex flex-wrap items-center gap-2 pt-1">
+                {% if batch_id %}<input type="hidden" name="batch_id" value="{{ batch_id }}">{% endif %}
+                <button type="submit" class="btn-primary py-2 px-4 text-xs font-semibold">Apply Filters</button>
+                <a href="{% url 'accounts:dean_eligibility_audit_list' %}" class="btn-secondary py-2 px-3 text-xs">Reset</a>
+                {% if batch_id %}
+                <span class="px-2.5 py-1 rounded-full bg-[#FAF4EB] border border-[#E8DED4] text-[11px] font-mono text-[#702C3B]">
+                    Batch Filter: {{ batch_id|truncatechars:14 }}
+                </span>
+                {% endif %}
+            </div>
+        </form>
+    </section>
+
+    <!-- Paginated Audit Table -->
+    <div class="card p-0 overflow-hidden border border-[#E8DED4] bg-white rounded-xl shadow-2xs">
+        <div class="px-5 py-3.5 border-b border-[#E8DED4] bg-[#FAF4EB]/50 flex items-center justify-between gap-2">
+            <h2 class="text-sm font-bold text-[#35251F]">Audit Records</h2>
+            <span class="text-xs text-[#8A7B72] font-medium">{{ page_obj.paginator.count }} total record{{ page_obj.paginator.count|pluralize }}</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="data-table w-full text-left text-xs">
+                <thead>
+                    <tr>
+                        <th>Timestamp</th>
+                        <th>Student</th>
+                        <th>Hostel</th>
+                        <th>Change Type</th>
+                        <th>Before &rarr; After</th>
+                        <th>Updating Authority</th>
+                        <th>Source</th>
+                        <th class="text-right">Details</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in page_obj %}
+                    <tr>
+                        <td class="font-mono text-[11px] whitespace-nowrap">{{ entry.timestamp|date:"M d, Y H:i" }}</td>
+                        <td>
+                            <a href="{% url 'accounts:student_detail' pk=entry.student.id %}" class="font-semibold text-[#702C3B] hover:underline block">
+                                {{ entry.student.full_name }}
+                            </a>
+                            <span class="text-[11px] text-[#8A7B72] font-mono">{{ entry.student.registration_number|default:entry.student.email }}</span>
+                        </td>
+                        <td class="text-xs">
+                            {% if entry.hostel %}{{ entry.hostel.name }}{% else %}<span class="text-[#8A7B72] italic">Unallocated</span>{% endif %}
+                        </td>
+                        <td class="font-medium text-[#35251F]">{{ entry.get_field_changed_display }}</td>
+                        <td class="font-mono text-[11px]">
+                            <span class="text-[#8A7B72]">{{ entry.previous_value|default:"—" }}</span>
+                            <span class="mx-1">&rarr;</span>
+                            <span class="font-bold text-[#35251F]">{{ entry.new_value|default:"—" }}</span>
+                        </td>
+                        <td>
+                            <span class="font-semibold text-[#35251F] block">{{ entry.acting_user_name|default:"System" }}</span>
+                            <span class="text-[10px] text-[#8A7B72]">{{ entry.acting_role }}</span>
+                        </td>
+                        <td>
+                            <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4]">
+                                {{ entry.get_source_display }}
+                            </span>
+                        </td>
+                        <td class="text-right whitespace-nowrap">
+                            <a href="{% url 'accounts:dean_eligibility_audit_detail' pk=entry.id %}" class="text-xs font-bold text-[#702C3B] hover:underline">
+                                Audit Detail &rarr;
+                            </a>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="8" class="text-center py-8 text-xs text-[#8A7B72]">
+                            No student eligibility audit entries match the selected filters.
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include 'components/pagination.html' %}
+    </div>
+</div>
+{% endblock %}

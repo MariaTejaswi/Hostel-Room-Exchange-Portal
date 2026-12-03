@@ -77,20 +77,28 @@ def navigation_context(request):
 
     # Universal notifications context across all user profiles
     try:
+        from django.db.models import Count, OuterRef, Subquery, Value
+        from django.db.models.functions import Coalesce
         from apps.exchange.models import Notification
+
+        unread_subquery = (
+            Notification.objects.filter(
+                recipient_id=OuterRef("recipient_id"),
+                read_at__isnull=True,
+            )
+            .order_by()
+            .values("recipient_id")
+            .annotate(total=Count("id"))
+            .values("total")[:1]
+        )
         recent = list(
             Notification.objects.filter(recipient=user)
+            .annotate(total_unread=Coalesce(Subquery(unread_subquery), Value(0)))
             .only("id", "notification_type", "message", "read_at", "created_at")
             .order_by("-created_at")[:5]
         )
         context["recent_notifications"] = recent
-        if len(recent) < 5:
-            # If user has fewer than 5 notifications total, count unread from the loaded slice directly
-            context["unread_notifications_count"] = sum(1 for n in recent if n.read_at is None)
-        else:
-            context["unread_notifications_count"] = Notification.objects.filter(
-                recipient=user, read_at__isnull=True
-            ).count()
+        context["unread_notifications_count"] = recent[0].total_unread if recent else 0
     except Exception:
         context["unread_notifications_count"] = 0
         context["recent_notifications"] = []

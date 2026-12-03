@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django import forms
 from django.contrib.auth import authenticate, password_validation
 from django.core.exceptions import ValidationError
@@ -121,10 +122,69 @@ class StudentCreateForm(forms.Form):
         help_text="Unverified student claim. Official residential eligibility will remain unverified until verified by Hostel Administration.",
         widget=forms.Select(attrs={"class": "form-select"}),
     )
+    outstanding_fee_amount = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal("0.00"),
+        required=True,
+        label="Outstanding Fee Amount (₹)",
+        help_text="Required explicit balance. Enter 0.00 when there are no outstanding dues.",
+        widget=forms.NumberInput(
+            attrs={
+                "class": "form-input",
+                "step": "0.01",
+                "min": "0.00",
+                "placeholder": "Enter explicit amount (e.g. 0.00 or 2500.00)",
+                "required": True,
+            }
+        ),
+    )
+    disciplinary_hold_status = forms.ChoiceField(
+        choices=[
+            ("", "Select Disciplinary Hold Status..."),
+            ("inactive", "Inactive"),
+            ("active", "Active"),
+        ],
+        required=True,
+        label="Disciplinary Hold Status",
+        help_text="Required explicit status. Cannot be silently defaulted.",
+        widget=forms.Select(attrs={"class": "form-select", "required": True}),
+    )
+    disciplinary_hold_reason = forms.CharField(
+        required=False,
+        max_length=1000,
+        label="Disciplinary Reason / Reference",
+        help_text="Mandatory case reference or summary when Disciplinary Hold is Active (restricted to authorized staff).",
+        widget=forms.Textarea(
+            attrs={
+                "class": "form-textarea",
+                "rows": 2,
+                "placeholder": "Required when Disciplinary Hold Status is Active...",
+            }
+        ),
+    )
 
     def __init__(self, *args, institution=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.institution = institution
+
+    def clean(self):
+        cleaned_data = super().clean()
+        hold_status = cleaned_data.get("disciplinary_hold_status")
+        hold_reason = (cleaned_data.get("disciplinary_hold_reason") or "").strip()
+
+        if hold_status == "active":
+            cleaned_data["disciplinary_hold_active"] = True
+            if not hold_reason:
+                self.add_error(
+                    "disciplinary_hold_reason",
+                    "A disciplinary reason or reference is required when activating a disciplinary hold.",
+                )
+        elif hold_status == "inactive":
+            cleaned_data["disciplinary_hold_active"] = False
+            cleaned_data["disciplinary_hold_reason"] = ""
+
+        return cleaned_data
 
     def clean_full_name(self):
         name = self.cleaned_data.get("full_name", "").strip()
@@ -346,6 +406,106 @@ class StudentCSVUploadForm(forms.Form):
             raise forms.ValidationError("File size exceeds the 2MB limit.")
 
         return file
+
+
+class StudentEligibilityUpdateForm(forms.Form):
+    """Form for authorized Wardens (or Sysadmin when unallocated) to update fee/disciplinary status."""
+
+    expected_version = forms.IntegerField(widget=forms.HiddenInput(), required=True)
+    outstanding_fee_amount = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal("0.00"),
+        required=True,
+        label="Outstanding Fee Amount (₹)",
+        help_text="Enter 0.00 for 'No outstanding dues' or any positive amount for outstanding dues.",
+        widget=forms.NumberInput(
+            attrs={
+                "class": "form-input",
+                "step": "0.01",
+                "min": "0.00",
+                "required": True,
+            }
+        ),
+    )
+    disciplinary_hold_status = forms.ChoiceField(
+        choices=[
+            ("inactive", "Inactive"),
+            ("active", "Active"),
+        ],
+        required=True,
+        label="Disciplinary Hold",
+        widget=forms.Select(attrs={"class": "form-select", "required": True}),
+    )
+    disciplinary_hold_reason = forms.CharField(
+        required=False,
+        max_length=1000,
+        label="Disciplinary Hold Reason / Reference",
+        help_text="Required when Disciplinary Hold is Active. Visible only to authorized staff and Dean oversight.",
+        widget=forms.Textarea(
+            attrs={
+                "class": "form-textarea",
+                "rows": 3,
+                "placeholder": "Official disciplinary case number or staff reference (required when Active)...",
+            }
+        ),
+    )
+    change_reason = forms.CharField(
+        required=True,
+        min_length=5,
+        max_length=500,
+        label="Update Reason / Justification",
+        help_text="Mandatory reason for this fee or disciplinary update (minimum 5 characters; recorded in permanent audit log).",
+        widget=forms.Textarea(
+            attrs={
+                "class": "form-textarea",
+                "rows": 2,
+                "placeholder": "Explain why fees or disciplinary hold status are being updated (min 5 characters)...",
+                "required": True,
+            }
+        ),
+    )
+
+    def __init__(self, *args, student=None, **kwargs):
+        if student is not None and "initial" not in kwargs:
+            kwargs["initial"] = {
+                "expected_version": student.eligibility_version,
+                "outstanding_fee_amount": (
+                    f"{student.outstanding_fee_amount:.2f}"
+                    if student.outstanding_fee_amount is not None
+                    else "0.00"
+                ),
+                "disciplinary_hold_status": "active" if student.disciplinary_hold_active else "inactive",
+                "disciplinary_hold_reason": student.disciplinary_hold_reason or "",
+            }
+        super().__init__(*args, **kwargs)
+
+    def clean(self):
+        cleaned_data = super().clean()
+        hold_status = cleaned_data.get("disciplinary_hold_status")
+        hold_reason = (cleaned_data.get("disciplinary_hold_reason") or "").strip()
+        change_reason = (cleaned_data.get("change_reason") or "").strip()
+
+        if hold_status == "active":
+            cleaned_data["disciplinary_hold_active"] = True
+            if not hold_reason:
+                self.add_error(
+                    "disciplinary_hold_reason",
+                    "A disciplinary reason or reference is required when activating a disciplinary hold.",
+                )
+        else:
+            cleaned_data["disciplinary_hold_active"] = False
+            cleaned_data["disciplinary_hold_reason"] = ""
+
+        if len(change_reason) < 5:
+            self.add_error(
+                "change_reason",
+                "A documented reason (at least 5 characters) is required for every fee or disciplinary hold update.",
+            )
+        else:
+            cleaned_data["change_reason"] = change_reason
+
+        return cleaned_data
 
 
 class PasswordSetupForm(forms.Form):

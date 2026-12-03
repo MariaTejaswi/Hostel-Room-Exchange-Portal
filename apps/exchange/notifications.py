@@ -104,3 +104,76 @@ def dispatch_proposal_notification(
 
     transaction.on_commit(deliver_channels)
     return notification
+
+
+def dispatch_dean_eligibility_alerts(
+    *,
+    institution,
+    message: str,
+    target_url: str = "",
+) -> int:
+    """
+    Create persistent in-app oversight notifications for all active Deans of Student
+    Welfare in `institution`, scheduling post-commit email delivery via `transaction.on_commit`.
+
+    Resilient by design: if no Dean exists or notification/email delivery fails, logs
+    safely without interrupting or rolling back the authoritative eligibility transaction.
+    Never include confidential disciplinary notes in `message`.
+    """
+    if institution is None:
+        return 0
+
+    try:
+        from django.contrib.auth import get_user_model
+
+        UserModel = get_user_model()
+        deans = list(
+            UserModel.objects.filter(
+                institution=institution,
+                is_active=True,
+                groups__name="Dean of Student Welfare",
+            ).distinct()
+        )
+    except Exception:
+        logger.exception("Failed resolving Dean recipients for institution %s", getattr(institution, "pk", None))
+        return 0
+
+    if not deans:
+        return 0
+
+    created_notifications = []
+    for dean in deans:
+        try:
+            with transaction.atomic():
+                notif = Notification.objects.create(
+                    recipient=dean,
+                    notification_type=Notification.NotificationType.ELIGIBILITY_ALERT,
+                    message=message,
+                    target_url=target_url,
+                )
+                created_notifications.append((dean, notif))
+        except Exception:
+            logger.exception(
+                "Failed to persist Dean eligibility notification for user %s",
+                getattr(dean, "pk", None),
+            )
+
+    if created_notifications:
+        email_targets = [
+            (dean.email, message)
+            for dean, _ in created_notifications
+            if getattr(dean, "email", None)
+        ]
+
+        def _send_emails():
+            subject = "[RoomLoop] Student Exchange Eligibility Oversight Alert"
+            for recipient_email, body in email_targets:
+                send_email_delivery(
+                    recipient_email=recipient_email,
+                    subject=subject,
+                    message=body,
+                )
+
+        transaction.on_commit(_send_emails)
+
+    return len(created_notifications)

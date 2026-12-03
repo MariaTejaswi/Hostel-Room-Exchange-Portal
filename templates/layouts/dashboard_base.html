@@ -107,6 +107,9 @@
                                         </p>
                                         <span class="text-[10px] text-[#8A7B72] mt-1 block">
                                             {{ notif.created_at|date:"M d, H:i" }}
+                                            {% if notif.target_url %}
+                                            &bull; <a href="{{ notif.target_url }}" class="font-bold text-[#702C3B] hover:underline">Audit detail &rarr;</a>
+                                            {% endif %}
                                         </span>
                                     </div>
                                 </div>

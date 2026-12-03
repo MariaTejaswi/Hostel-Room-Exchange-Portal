@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
-from .models import User
+from .models import StudentEligibilityAuditLog, User
 
 
 @admin.register(User)
@@ -42,3 +42,31 @@ class UserAdmin(BaseUserAdmin):
     )
 
     readonly_fields = ("date_joined", "last_login", "created_at", "updated_at")
+
+
+@admin.register(StudentEligibilityAuditLog)
+class StudentEligibilityAuditLogAdmin(admin.ModelAdmin):
+    list_display = (
+        "timestamp",
+        "student",
+        "institution",
+        "hostel",
+        "field_changed",
+        "previous_value",
+        "new_value",
+        "acting_user_name",
+        "acting_role",
+        "source",
+    )
+    list_filter = ("institution", "source", "field_changed", "acting_role")
+    search_fields = ("student__full_name", "student__registration_number", "acting_user_name", "change_reason")
+    readonly_fields = [f.name for f in StudentEligibilityAuditLog._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

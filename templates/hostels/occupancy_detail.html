@@ -234,5 +234,61 @@
             </div>
         </div>
     </div>
+
+    <!-- Exchange Eligibility Card (Fee Clearance & Disciplinary Hold) -->
+    <div class="card border border-[#E8DED4] bg-white rounded-xl p-5 sm:p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E8DED4]">
+            <div>
+                <h2 class="text-base font-bold text-[#35251F] tracking-tight">Exchange Eligibility</h2>
+                <p class="text-xs text-[#8A7B72]">Authoritative outstanding fee dues, disciplinary hold status, and exchange policy status.</p>
+            </div>
+            <div class="flex items-center gap-2">
+                {% if can_view_student_staff %}
+                <a href="{% url 'accounts:student_detail' pk=occupancy.student.id %}" class="btn-secondary btn-sm">
+                    Student Detail
+                </a>
+                {% endif %}
+                {% if can_edit_eligibility %}
+                <a href="{% url 'accounts:student_eligibility_edit' pk=occupancy.student.id %}?next={{ request.path }}" class="btn-primary btn-sm">
+                    Manage Fee &amp; Disciplinary Status
+                </a>
+                {% endif %}
+            </div>
+        </div>
+
+        <dl class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72]">Outstanding Fee Amount</dt>
+                <dd class="mt-1 text-sm font-bold text-[#35251F]">{{ occupancy.student.fee_status_display }}</dd>
+            </div>
+            <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72]">Disciplinary Hold</dt>
+                <dd class="mt-1 text-sm font-bold {% if occupancy.student.disciplinary_hold_active %}text-red-700{% else %}text-[#35251F]{% endif %}">
+                    {{ occupancy.student.disciplinary_hold_display }}
+                </dd>
+            </div>
+            <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                <dt class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72]">Current Policy Clearance</dt>
+                <dd class="mt-1">
+                    {% if eligibility_report and eligibility_report.is_eligible %}
+                    <span class="badge-success px-2.5 py-0.5 rounded-full text-xs font-semibold">Eligible</span>
+                    {% else %}
+                    <span class="badge-warning px-2.5 py-0.5 rounded-full text-xs font-semibold">Blocked</span>
+                    {% endif %}
+                </dd>
+            </div>
+        </dl>
+
+        {% if eligibility_report and not eligibility_report.is_eligible %}
+        <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+            <p class="font-bold">Blocking Condition(s):</p>
+            <ul class="list-disc list-inside space-y-0.5 text-amber-900">
+                {% for reason in eligibility_report.reasons %}
+                <li>{{ reason }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+    </div>
 </div>
 {% endblock %}

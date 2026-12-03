@@ -242,3 +242,129 @@ def can_verify_residential_eligibility(user: User) -> bool:
         return False
 
     return user.is_hostel_admin_role
+
+
+def get_student_authoritative_hostel(student: User) -> Hostel | None:
+    """
+    Resolve a student's authoritative hostel exclusively from their active occupancy.
+    Never infers hostel scope from requested destination beds or unverified claims.
+    """
+    if not student or not getattr(student, "pk", None):
+        return None
+    occ = (
+        StudentOccupancy.objects.filter(
+            student_id=student.pk,
+            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        )
+        .select_related("bed__room__floor__block__hostel")
+        .first()
+    )
+    if occ:
+        return occ.bed.room.floor.block.hostel
+    return None
+
+
+def can_edit_student_fee_disciplinary(actor: User, student: User) -> tuple[bool, str]:
+    """
+    Determine whether `actor` may edit `student`'s outstanding fee or disciplinary hold.
+
+    Authority Rules:
+    - Students cannot edit their own fee or disciplinary status.
+    - Dean, Chief Warden, and Hostel Administrator do NOT hold fee/hold edit authority.
+    - Allocated students: ONLY an assigned Warden of the student's actively allocated
+      hostel may edit. (Never inferred from a requested destination bed.)
+    - Unallocated students: No pre-allocation hostel assignment exists, so maintenance
+      remains with the existing student-management authority (System Administrator)
+      until a valid hostel allocation exists.
+    - Strictly institution-scoped.
+    """
+    if not actor or not actor.is_authenticated or not getattr(actor, "institution_id", None):
+        return False, "Authentication with institutional context is required."
+    if not actor.is_active:
+        return False, "Inactive user accounts cannot perform updates."
+    if not student or not getattr(student, "pk", None):
+        return False, "Target student account was not found."
+    if actor.institution_id != student.institution_id:
+        return False, "You cannot manage students belonging to another institution."
+    if not student.is_student_role:
+        return False, "Fee and disciplinary eligibility applies only to Student accounts."
+    if actor.pk == student.pk or actor.is_student_role:
+        return False, "Students cannot edit their own fee amount or disciplinary hold."
+
+    if actor.is_dean_role or actor.is_chief_warden_role or actor.is_hostel_admin_role:
+        return (
+            False,
+            "Your role does not have permission to edit student fee or disciplinary status.",
+        )
+
+    active_hostel = get_student_authoritative_hostel(student)
+    if active_hostel is not None:
+        if actor.is_warden_role:
+            from apps.hostels.selectors import get_warden_assigned_hostel_ids
+
+            if active_hostel.id in get_warden_assigned_hostel_ids(actor):
+                return True, ""
+            return (
+                False,
+                f"You are not assigned to supervise '{active_hostel.name}'.",
+            )
+        if actor.is_sysadmin_role:
+            return (
+                False,
+                "This student holds an active hostel allocation and must be updated by their assigned Hostel Warden.",
+            )
+        return False, "You are not authorized to update student fee or disciplinary status."
+
+    # Student is currently unallocated; retain maintenance with existing student-management authority.
+    if actor.is_warden_role:
+        return (
+            False,
+            "This student has no active hostel allocation; Wardens may only update residents allocated to their assigned hostels.",
+        )
+    if can_manage_student_accounts(actor):
+        return True, ""
+    return False, "You are not authorized to update unallocated student fee or disciplinary status."
+
+
+def can_view_student_eligibility_staff(actor: User, student: User) -> tuple[bool, str]:
+    """
+    Check if a staff authority may view a student's detailed staff profile (including
+    disciplinary hold references).
+    """
+    if not actor or not actor.is_authenticated or not getattr(actor, "institution_id", None):
+        return False, "Authentication with institutional context is required."
+    if not student or actor.institution_id != student.institution_id:
+        return False, "You cannot view student records from another institution."
+    if not student.is_student_role or actor.is_student_role:
+        return False, "Access restricted to authorized staff."
+
+    if (
+        actor.is_dean_role
+        or actor.is_chief_warden_role
+        or actor.is_hostel_admin_role
+        or can_manage_student_accounts(actor)
+    ):
+        return True, ""
+
+    if actor.is_warden_role:
+        active_hostel = get_student_authoritative_hostel(student)
+        if active_hostel is not None:
+            from apps.hostels.selectors import get_warden_assigned_hostel_ids
+
+            if active_hostel.id in get_warden_assigned_hostel_ids(actor):
+                return True, ""
+        return (
+            False,
+            "Wardens may only inspect students actively allocated to their assigned hostels.",
+        )
+
+    return False, "Access restricted to authorized staff."
+
+
+def can_view_dean_eligibility_oversight(actor: User) -> bool:
+    """
+    Check whether actor may access the institution-wide read-only Dean eligibility audit screen.
+    """
+    if not actor or not actor.is_authenticated or not getattr(actor, "institution_id", None):
+        return False
+    return actor.is_dean_role

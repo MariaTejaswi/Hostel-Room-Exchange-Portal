@@ -1,5 +1,9 @@
 import uuid
+from decimal import Decimal
 from django.db import models
+from django.db.models import Q
+from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
 from django.contrib.auth.models import (
     AbstractBaseUser,
     BaseUserManager,
@@ -129,6 +133,42 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
         db_index=True,
         help_text="Authoritative verified residential eligibility (set by Registrar / Student Welfare)",
     )
+    outstanding_fee_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Authoritative outstanding dues amount in INR (NULL until initialized or set)",
+    )
+    disciplinary_hold_active = models.BooleanField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Authoritative active disciplinary hold status (NULL until initialized or set)",
+    )
+    disciplinary_hold_reason = models.TextField(
+        blank=True,
+        default="",
+        help_text="Confidential disciplinary hold reason or case reference (restricted to authorized staff)",
+    )
+    eligibility_status_updated_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp of the last fee or disciplinary status update",
+    )
+    eligibility_status_updated_by = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="eligibility_status_updates",
+        help_text="Authority who last updated fee or disciplinary status",
+    )
+    eligibility_version = models.PositiveIntegerField(
+        default=0,
+        help_text="Optimistic concurrency version counter for fee and disciplinary updates",
+    )
     account_status = models.CharField(
         max_length=20,
         choices=AccountStatus.choices,
@@ -160,7 +200,11 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
                 fields=["institution", "registration_number"],
                 condition=models.Q(registration_number__isnull=False) & ~models.Q(registration_number=""),
                 name="unique_registration_per_institution",
-            )
+            ),
+            models.CheckConstraint(
+                condition=Q(outstanding_fee_amount__isnull=True) | Q(outstanding_fee_amount__gte=Decimal("0.00")),
+                name="accounts_user_outstanding_fee_non_negative",
+            ),
         ]
 
     def __str__(self):
@@ -224,6 +268,22 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
     @property
     def is_sysadmin_role(self) -> bool:
         return self.primary_role == "System Administrator"
+
+    @property
+    def fee_status_display(self) -> str:
+        """Human-readable display of outstanding fee amount."""
+        if self.outstanding_fee_amount is None:
+            return "Not initialized"
+        if self.outstanding_fee_amount <= Decimal("0.00"):
+            return "No outstanding dues"
+        return f"Outstanding dues: ₹{self.outstanding_fee_amount:.2f}"
+
+    @property
+    def disciplinary_hold_display(self) -> str:
+        """Human-readable display of disciplinary hold status."""
+        if self.disciplinary_hold_active is None:
+            return "Not initialized"
+        return "Active" if self.disciplinary_hold_active else "Inactive"
 
     @property
     def current_occupancy(self):
@@ -290,3 +350,109 @@ class EligibilityVerificationRecord(TimeStampedModel):
 
     def __str__(self):
         return f"{self.student.full_name}: {self.previous_eligibility} -> {self.new_eligibility} by {self.verifier.full_name}"
+
+
+class StudentEligibilityAuditLog(models.Model):
+    """
+    Immutable, append-only audit trail for every student fee and disciplinary status
+    creation, administrative initialization, CSV import, or manual update.
+    Preserves historical actor identity and role even if the actor's current role changes.
+    """
+
+    class FieldChanged(models.TextChoices):
+        OUTSTANDING_FEE_AMOUNT = "outstanding_fee_amount", "Outstanding Fee Amount"
+        DISCIPLINARY_HOLD_ACTIVE = "disciplinary_hold_active", "Disciplinary Hold"
+        DISCIPLINARY_HOLD_REASON = "disciplinary_hold_reason", "Disciplinary Reason / Reference"
+
+    class Source(models.TextChoices):
+        INITIALIZATION = "initialization", "Initialization"
+        STUDENT_CREATION = "student_creation", "Student Creation"
+        CSV_IMPORT = "csv_import", "CSV Import"
+        MANUAL_UPDATE = "manual_update", "Manual Update"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    student = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="eligibility_audit_logs",
+    )
+    institution = models.ForeignKey(
+        Institution,
+        on_delete=models.CASCADE,
+        related_name="student_eligibility_audit_logs",
+    )
+    hostel = models.ForeignKey(
+        "hostels.Hostel",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="student_eligibility_audit_logs",
+        help_text="Authoritative allocated hostel of the student at the time of change (if allocated).",
+    )
+    field_changed = models.CharField(
+        max_length=50,
+        choices=FieldChanged.choices,
+        db_index=True,
+    )
+    previous_value = models.CharField(max_length=255, blank=True, default="")
+    new_value = models.CharField(max_length=255, blank=True, default="")
+    change_reason = models.TextField(
+        help_text="Official reason, reference, or initialization note.",
+    )
+    acting_user = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="performed_eligibility_audits",
+    )
+    acting_user_name = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Historical snapshot of the acting authority's full name.",
+    )
+    acting_user_email = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Historical snapshot of the acting authority's email.",
+    )
+    acting_role = models.CharField(
+        max_length=64,
+        db_index=True,
+        help_text="Historical role held by the acting user when the change occurred.",
+    )
+    source = models.CharField(
+        max_length=32,
+        choices=Source.choices,
+        db_index=True,
+    )
+    batch_id = models.UUIDField(null=True, blank=True, db_index=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    timestamp = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "accounts_student_eligibility_audit_logs"
+        verbose_name = "Student Eligibility Audit Log"
+        verbose_name_plural = "Student Eligibility Audit Logs"
+        ordering = ["-timestamp"]
+        indexes = [
+            models.Index(fields=["institution", "timestamp"]),
+            models.Index(fields=["institution", "hostel", "timestamp"]),
+            models.Index(fields=["institution", "field_changed", "timestamp"]),
+            models.Index(fields=["institution", "source", "timestamp"]),
+            models.Index(fields=["student", "timestamp"]),
+        ]
+
+    def __str__(self):
+        actor = self.acting_user_name or self.acting_role or "System"
+        return f"{self.student.full_name} [{self.field_changed}] {self.previous_value} -> {self.new_value} by {actor}"
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Student eligibility audit logs are immutable and cannot be modified.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Student eligibility audit logs are immutable and cannot be deleted.")

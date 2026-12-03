@@ -5,7 +5,11 @@
 {% block breadcrumb_current %}{{ student.full_name }}{% endblock %}
 
 {% block breadcrumbs %}
+{% if is_sysadmin %}
 <a href="{% url 'accounts:student_list' %}" class="text-slate-500 hover:text-teal-700 font-medium transition-colors">Students</a>
+{% else %}
+<span class="text-slate-500 font-medium">Student Record</span>
+{% endif %}
 <span class="text-slate-300">/</span>
 <span class="text-slate-900 font-semibold truncate">{{ student.full_name }}</span>
 {% endblock %}
@@ -169,6 +173,97 @@
                 </div>
                 {% else %}
                 <p class="text-xs text-slate-500 italic py-2">No formal verification records on file. Eligibility is currently unverified.</p>
+                {% endif %}
+            </div>
+
+            <!-- Exchange Eligibility Card (Fee & Disciplinary Status) -->
+            <div class="card p-5 sm:p-6 border border-[#E8DED4]">
+                <div class="flex flex-wrap items-center justify-between gap-3 mb-4 pb-2 border-b border-[#E8DED4]">
+                    <div>
+                        <h2 class="text-xs font-bold text-[#35251F] uppercase tracking-wider">
+                            Exchange Eligibility
+                        </h2>
+                        <p class="text-[11px] text-[#8A7B72] mt-0.5">Authoritative fee dues, disciplinary hold, and policy enforcement status</p>
+                    </div>
+                    {% if can_edit_eligibility %}
+                    <a href="{% url 'accounts:student_eligibility_edit' pk=student.id %}" class="btn-primary py-1.5 px-3 text-xs font-semibold">
+                        Update Fee &amp; Disciplinary Status
+                    </a>
+                    {% endif %}
+                </div>
+
+                <dl class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div class="p-3 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                        <dt class="font-bold text-[10px] uppercase tracking-wider text-[#8A7B72]">Outstanding Fee Amount</dt>
+                        <dd class="mt-1 text-sm font-bold text-[#35251F]">{{ student.fee_status_display }}</dd>
+                    </div>
+                    <div class="p-3 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                        <dt class="font-bold text-[10px] uppercase tracking-wider text-[#8A7B72]">Disciplinary Hold</dt>
+                        <dd class="mt-1 text-sm font-bold {% if student.disciplinary_hold_active %}text-red-700{% else %}text-[#35251F]{% endif %}">
+                            {{ student.disciplinary_hold_display }}
+                        </dd>
+                    </div>
+                    {% if student.disciplinary_hold_active and student.disciplinary_hold_reason %}
+                    <div class="sm:col-span-2 p-3 rounded-xl bg-red-50/70 border border-red-200">
+                        <dt class="font-bold text-[10px] uppercase tracking-wider text-red-800">Staff Disciplinary Reason / Reference (Restricted)</dt>
+                        <dd class="mt-1 text-xs text-red-950 leading-relaxed break-words">{{ student.disciplinary_hold_reason }}</dd>
+                    </div>
+                    {% endif %}
+                    <div>
+                        <dt class="font-medium text-slate-500">Current Exchange Policy Status</dt>
+                        <dd class="mt-1">
+                            {% if exchange_eligibility_report and exchange_eligibility_report.is_eligible %}
+                            <span class="badge-success px-2.5 py-0.5 rounded-full text-xs font-semibold">Eligible</span>
+                            {% else %}
+                            <span class="badge-warning px-2.5 py-0.5 rounded-full text-xs font-semibold">Blocked</span>
+                            {% endif %}
+                        </dd>
+                    </div>
+                    <div>
+                        <dt class="font-medium text-slate-500">Last Updated &amp; Authority</dt>
+                        <dd class="mt-1 text-slate-800">
+                            {% if student.eligibility_status_updated_at %}
+                                {{ student.eligibility_status_updated_at|date:"M d, Y H:i" }}
+                                {% if student.eligibility_status_updated_by %}
+                                    by <strong>{{ student.eligibility_status_updated_by.full_name }}</strong>
+                                {% endif %}
+                            {% else %}
+                                <span class="text-slate-400 italic">Not initialized</span>
+                            {% endif %}
+                        </dd>
+                    </div>
+                </dl>
+
+                {% if exchange_eligibility_report and not exchange_eligibility_report.is_eligible %}
+                <div class="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                    <p class="font-bold">Blocking Condition(s):</p>
+                    <ul class="list-disc list-inside space-y-0.5 text-amber-900">
+                        {% for reason in exchange_eligibility_report.reasons %}
+                        <li>{{ reason }}</li>
+                        {% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+
+                {% if eligibility_audit_logs %}
+                <div class="mt-5 pt-4 border-t border-slate-100">
+                    <h3 class="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2.5">Recent Fee &amp; Disciplinary Audit History</h3>
+                    <div class="space-y-2">
+                        {% for elog in eligibility_audit_logs %}
+                        <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] space-y-1">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-semibold text-slate-800">{{ elog.get_field_changed_display }}: <span class="font-mono">{{ elog.previous_value }} &rarr; {{ elog.new_value }}</span></span>
+                                <span class="text-slate-400">{{ elog.timestamp|date:"M d, Y H:i" }}</span>
+                            </div>
+                            <div class="text-slate-600">
+                                <span>{{ elog.get_source_display }}</span> &bull;
+                                <span>By <strong>{{ elog.acting_user_name|default:"System" }}</strong> ({{ elog.acting_role }})</span>
+                            </div>
+                            <p class="text-slate-700 italic">"{{ elog.change_reason }}"</p>
+                        </div>
+                        {% endfor %}
+                    </div>
+                </div>
                 {% endif %}
             </div>
         </div>

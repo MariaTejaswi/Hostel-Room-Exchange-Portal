@@ -93,6 +93,10 @@
                                 <a href="{% url 'hostels:occupancy_detail' pk=occ.id %}" class="text-xs text-teal-700 hover:text-teal-800 font-medium">
                                     Details
                                 </a>
+                                <span class="text-slate-300">|</span>
+                                <a href="{% url 'accounts:student_detail' pk=occ.student.id %}" class="text-xs text-[#702C3B] hover:underline font-medium">
+                                    Eligibility
+                                </a>
                                 {% if occ.status == 'active' %}
                                 <span class="text-slate-300">|</span>
                                 <a href="{% url 'hostels:occupancy_release' pk=occ.id %}" class="text-xs text-red-600 hover:text-red-700 font-medium">

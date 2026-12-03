@@ -11,6 +11,7 @@ from apps.hostels.models import Hostel, OperationalStatus, Room, StudentOccupanc
 
 from .eligibility import (
     ExternalEligibilityAdapter,
+    resolve_eligibility_adapter,
     validate_exchange_request_eligibility,
 )
 from .models import (
@@ -507,12 +508,12 @@ def _request_is_graph_eligible(
         except (ValueError, TypeError):
             return False
 
+    effective_adapter = resolve_eligibility_adapter(status_adapter)
+
     # Fee clearance validation (evaluated once per candidate student, never per edge)
     req_fee = configured_policies.get(PolicyRule.Key.REQUIRE_FEE_CLEARANCE)
     if req_fee:
-        if status_adapter is None:
-            return False
-        fee_res = status_adapter.check_fee_status(student)
+        fee_res = effective_adapter.check_fee_status(student)
         if (
             not fee_res.available
             or fee_res.status in ("unknown", "unavailable", "blocked")
@@ -523,9 +524,7 @@ def _request_is_graph_eligible(
     # Disciplinary hold validation
     req_disc = configured_policies.get(PolicyRule.Key.REQUIRE_NO_DISCIPLINARY_HOLD)
     if req_disc:
-        if status_adapter is None:
-            return False
-        disc_res = status_adapter.check_disciplinary_status(student)
+        disc_res = effective_adapter.check_disciplinary_status(student)
         if (
             not disc_res.available
             or disc_res.status in ("unknown", "unavailable", "blocked")

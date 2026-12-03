@@ -96,6 +96,11 @@
                                 <span aria-hidden="true">&rarr;</span>
                             </a>
                             {% endif %}
+                        {% elif notification.target_url %}
+                            <a href="{{ notification.target_url }}" class="font-bold text-[#702C3B] hover:underline inline-flex items-center gap-1">
+                                <span>View audit details</span>
+                                <span aria-hidden="true">&rarr;</span>
+                            </a>
                         {% endif %}
                     </div>
 

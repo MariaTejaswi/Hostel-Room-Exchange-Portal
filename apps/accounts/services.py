@@ -1,11 +1,15 @@
 import logging
 import csv
 import io
+import uuid
+from decimal import Decimal, InvalidOperation
 from django.db import transaction
 from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.core.validators import validate_email
 from django.contrib.auth.tokens import default_token_generator
+from django.urls import reverse
+from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.utils.encoding import force_bytes, force_str
 from django.contrib.auth.password_validation import validate_password
@@ -13,8 +17,13 @@ from django.core.mail import send_mail
 from django.conf import settings
 from apps.core.models import AuditLog, Institution
 from apps.hostels.models import Hostel
-from .models import User, EligibilityVerificationRecord
-from .permissions import can_manage_student_accounts, can_verify_residential_eligibility
+from .models import StudentEligibilityAuditLog, User, EligibilityVerificationRecord
+from .permissions import (
+    can_edit_student_fee_disciplinary,
+    can_manage_student_accounts,
+    can_verify_residential_eligibility,
+    get_student_authoritative_hostel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +177,114 @@ def create_user_with_role(
     return user
 
 
+def _parse_fee_amount(raw_value) -> Decimal:
+    """Validate and normalize a non-negative 2-decimal fee amount without silent defaults."""
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        raise ValidationError({"outstanding_fee_amount": "Outstanding fee amount must be explicitly entered (enter 0.00 for no dues)."})
+
+    raw_str = str(raw_value).strip()
+    try:
+        dec = Decimal(raw_str)
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValidationError({"outstanding_fee_amount": f"Invalid fee amount '{raw_value}'. Provide a valid non-negative decimal."})
+
+    if not dec.is_finite():
+        raise ValidationError({"outstanding_fee_amount": "Fee amount must be a finite number."})
+    if dec < Decimal("0.00"):
+        raise ValidationError({"outstanding_fee_amount": "Outstanding fee amount cannot be negative."})
+
+    exponent = dec.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -2:
+        raise ValidationError({"outstanding_fee_amount": "Fee amount cannot have more than 2 decimal places."})
+
+    return dec.quantize(Decimal("0.01"))
+
+
+def _parse_disciplinary_hold(raw_value) -> bool:
+    """Validate explicit disciplinary hold status without silent defaults."""
+    if isinstance(raw_value, bool):
+        return raw_value
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        raise ValidationError({"disciplinary_hold_active": "Disciplinary hold status must be explicitly set to Active or Inactive."})
+
+    norm = str(raw_value).strip().lower()
+    if norm in ("active", "true", "yes", "1"):
+        return True
+    if norm in ("inactive", "false", "no", "0"):
+        return False
+    raise ValidationError({"disciplinary_hold_active": f"Invalid disciplinary hold status '{raw_value}'. Expected 'active' or 'inactive'."})
+
+
+def _validate_fee_and_disciplinary_inputs(
+    *,
+    outstanding_fee_amount,
+    disciplinary_hold_active,
+    disciplinary_hold_reason: str = "",
+) -> tuple[Decimal, bool, str]:
+    """Validate fee amount, hold flag, and mandatory hold reason when active."""
+    fee_amount = _parse_fee_amount(outstanding_fee_amount)
+    hold_active = _parse_disciplinary_hold(disciplinary_hold_active)
+    reason_clean = (disciplinary_hold_reason or "").strip()
+
+    if hold_active and not reason_clean:
+        raise ValidationError({
+            "disciplinary_hold_reason": "A disciplinary reason or reference is required when activating a disciplinary hold."
+        })
+    if not hold_active:
+        reason_clean = ""
+
+    return fee_amount, hold_active, reason_clean
+
+
+def _format_fee_audit_value(amount: Decimal | None) -> str:
+    if amount is None:
+        return "uninitialized"
+    return f"{Decimal(amount):.2f}"
+
+
+def _format_hold_audit_value(hold_active: bool | None) -> str:
+    if hold_active is None:
+        return "uninitialized"
+    return "Active" if hold_active else "Inactive"
+
+
+def _record_eligibility_audit(
+    *,
+    student: User,
+    institution: Institution,
+    hostel: Hostel | None,
+    field_changed: str,
+    previous_value: str,
+    new_value: str,
+    change_reason: str,
+    acting_user: User | None,
+    acting_role: str,
+    source: str,
+    batch_id=None,
+    ip_address: str | None = None,
+    timestamp=None,
+) -> StudentEligibilityAuditLog:
+    """Create one immutable eligibility audit entry capturing historical actor identity and role."""
+    timestamp = timestamp or timezone.now()
+    return StudentEligibilityAuditLog.objects.create(
+        student=student,
+        institution=institution,
+        hostel=hostel,
+        field_changed=field_changed,
+        previous_value=previous_value,
+        new_value=new_value,
+        change_reason=change_reason.strip(),
+        acting_user=acting_user,
+        acting_user_name=acting_user.full_name if acting_user else "System Initialization",
+        acting_user_email=acting_user.email if acting_user else "",
+        acting_role=acting_role,
+        source=source,
+        batch_id=batch_id,
+        ip_address=ip_address,
+        timestamp=timestamp,
+    )
+
+
 @transaction.atomic
 def create_student_account(
     *,
@@ -180,10 +297,16 @@ def create_student_account(
     academic_year: str = "",
     phone_number: str = "",
     claimed_residential_category: str = User.ClaimedResidentialCategory.UNSPECIFIED,
+    outstanding_fee_amount=None,
+    disciplinary_hold_active=None,
+    disciplinary_hold_reason: str = "",
+    audit_source: str = StudentEligibilityAuditLog.Source.STUDENT_CREATION,
+    batch_id=None,
     ip_address: str | None = None,
 ) -> User:
     """
     Create a new student account scoped to the acting System Administrator's institution.
+    Requires explicit outstanding_fee_amount and disciplinary_hold_active values.
     """
     if not can_manage_student_accounts(acting_user):
         raise PermissionDenied("Only authorized System Administrators can create student accounts.")
@@ -206,6 +329,13 @@ def create_student_account(
     if not registration_number:
         raise ValidationError({"registration_number": "Registration number is required for students."})
 
+    # Validate required explicit fee & disciplinary inputs before creating user
+    fee_amount, hold_active, hold_reason = _validate_fee_and_disciplinary_inputs(
+        outstanding_fee_amount=outstanding_fee_amount,
+        disciplinary_hold_active=disciplinary_hold_active,
+        disciplinary_hold_reason=disciplinary_hold_reason,
+    )
+
     # Uniqueness checks
     if User.objects.filter(email=email).exists():
         raise ValidationError({"email": "An account with this email address already exists."})
@@ -220,6 +350,7 @@ def create_student_account(
     if claimed_residential_category and claimed_residential_category not in User.ClaimedResidentialCategory.values:
         claimed_residential_category = User.ClaimedResidentialCategory.UNSPECIFIED
 
+    now = timezone.now()
     user = User(
         email=email,
         full_name=full_name,
@@ -231,6 +362,12 @@ def create_student_account(
         phone_number=phone_number.strip(),
         claimed_residential_category=claimed_residential_category,
         residential_eligibility=User.ResidentialEligibility.UNVERIFIED,
+        outstanding_fee_amount=fee_amount,
+        disciplinary_hold_active=hold_active,
+        disciplinary_hold_reason=hold_reason,
+        eligibility_status_updated_at=now,
+        eligibility_status_updated_by=acting_user,
+        eligibility_version=1,
         is_staff=False,
         is_superuser=False,
         account_status=User.AccountStatus.ACTIVE,
@@ -244,7 +381,60 @@ def create_student_account(
     group, _ = Group.objects.get_or_create(name=ROLE_STUDENT)
     user.groups.add(group)
 
-    # Log creation event in AuditLog
+    actor_role = acting_user.primary_role
+    source_note = (
+        "Initial student provisioning via CSV import."
+        if audit_source == StudentEligibilityAuditLog.Source.CSV_IMPORT
+        else "Initial student account provisioning."
+    )
+    _record_eligibility_audit(
+        student=user,
+        institution=institution,
+        hostel=None,
+        field_changed=StudentEligibilityAuditLog.FieldChanged.OUTSTANDING_FEE_AMOUNT,
+        previous_value="uninitialized",
+        new_value=_format_fee_audit_value(fee_amount),
+        change_reason=source_note,
+        acting_user=acting_user,
+        acting_role=actor_role,
+        source=audit_source,
+        batch_id=batch_id,
+        ip_address=ip_address,
+        timestamp=now,
+    )
+    _record_eligibility_audit(
+        student=user,
+        institution=institution,
+        hostel=None,
+        field_changed=StudentEligibilityAuditLog.FieldChanged.DISCIPLINARY_HOLD_ACTIVE,
+        previous_value="uninitialized",
+        new_value=_format_hold_audit_value(hold_active),
+        change_reason=source_note,
+        acting_user=acting_user,
+        acting_role=actor_role,
+        source=audit_source,
+        batch_id=batch_id,
+        ip_address=ip_address,
+        timestamp=now,
+    )
+    if hold_active and hold_reason:
+        _record_eligibility_audit(
+            student=user,
+            institution=institution,
+            hostel=None,
+            field_changed=StudentEligibilityAuditLog.FieldChanged.DISCIPLINARY_HOLD_REASON,
+            previous_value="",
+            new_value="[Recorded in restricted staff audit]",
+            change_reason=hold_reason,
+            acting_user=acting_user,
+            acting_role=actor_role,
+            source=audit_source,
+            batch_id=batch_id,
+            ip_address=ip_address,
+            timestamp=now,
+        )
+
+    # Log creation event in AuditLog without leaking confidential disciplinary narrative
     AuditLog.objects.create(
         acting_user=acting_user,
         institution=institution,
@@ -253,7 +443,8 @@ def create_student_account(
         target_id=str(user.id),
         change_summary=(
             f"Created student account {user.full_name} ({user.email}, Reg: {user.registration_number}, "
-            f"Dept: '{user.department or 'N/A'}', Claimed: '{user.get_claimed_residential_category_display()}')"
+            f"Dept: '{user.department or 'N/A'}', Claimed: '{user.get_claimed_residential_category_display()}', "
+            f"Fees: ₹{fee_amount:.2f}, Disciplinary Hold: {'Active' if hold_active else 'Inactive'})"
         ),
         ip_address=ip_address,
     )
@@ -635,10 +826,19 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         raise ValidationError("The uploaded CSV file is empty or missing headers.")
 
     normalized_fieldnames = {f.strip().lower(): f for f in reader.fieldnames if f}
-    required_fields = ["full_name", "registration_number", "email"]
+    required_fields = [
+        "full_name",
+        "registration_number",
+        "email",
+        "outstanding_fee_amount",
+        "disciplinary_hold_active",
+    ]
     for req in required_fields:
         if req not in normalized_fieldnames:
-            raise ValidationError(f"Missing required CSV column: '{req}'. Required headers: full_name, registration_number, email")
+            raise ValidationError(
+                f"Missing required CSV column: '{req}'. Required headers: "
+                "full_name, registration_number, email, outstanding_fee_amount, disciplinary_hold_active"
+            )
 
     valid_rows = []
     duplicate_rows = []
@@ -664,7 +864,7 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
 
         # Map case-insensitive keys
         row = {k.strip().lower(): (v.strip() if v else "") for k, v in raw_row.items() if k}
-        
+
         full_name = row.get("full_name", "").strip()
         reg_no = row.get("registration_number", "").strip().upper()
         email = row.get("email", "").strip().lower()
@@ -673,6 +873,9 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         year = _normalize_academic_year(row.get("academic_year", ""))
         phone = row.get("phone_number", "").strip()
         claimed = row.get("claimed_residential_category", "").strip().lower()
+        raw_fee = row.get("outstanding_fee_amount", "").strip()
+        raw_hold = row.get("disciplinary_hold_active", "").strip()
+        raw_hold_reason = row.get("disciplinary_hold_reason", "").strip()
 
         # Map claimed category aliases
         if claimed in ("male", "boy", "boys", "boys' hostel", "boys hostel"):
@@ -692,6 +895,9 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
             "academic_year": year,
             "phone_number": phone,
             "claimed_residential_category": claimed,
+            "outstanding_fee_amount": raw_fee,
+            "disciplinary_hold_active": raw_hold,
+            "disciplinary_hold_reason": raw_hold_reason,
         }
 
         # Validate required fields
@@ -709,6 +915,25 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
 
         if not reg_no:
             errors.append("Registration number is required.")
+
+        parsed_fee = None
+        parsed_hold = None
+        try:
+            parsed_fee = _parse_fee_amount(raw_fee)
+            parsed_data["outstanding_fee_amount"] = f"{parsed_fee:.2f}"
+        except ValidationError as exc:
+            errors.extend(exc.messages)
+
+        try:
+            parsed_hold = _parse_disciplinary_hold(raw_hold)
+            parsed_data["disciplinary_hold_active"] = parsed_hold
+        except ValidationError as exc:
+            errors.extend(exc.messages)
+
+        if parsed_hold is True and not raw_hold_reason:
+            errors.append("Disciplinary reason/reference is required when disciplinary_hold_active is Active.")
+        elif parsed_hold is False:
+            parsed_data["disciplinary_hold_reason"] = ""
 
         if errors:
             parsed_data["errors"] = errors
@@ -772,27 +997,36 @@ def process_csv_student_import(
     """
     Commit a validated batch of student accounts transactionally.
     Re-validates each record against database in real time to eliminate race conditions.
+    Sends a concise batch summary notification to institutional Deans without leaking
+    confidential disciplinary narratives.
     """
     if not can_manage_student_accounts(acting_user):
         raise PermissionDenied("Only authorized System Administrators can commit student imports.")
 
     created_count = 0
     errors = []
+    batch_id = uuid.uuid4()
 
     for row in rows:
         try:
-            create_student_account(
-                acting_user=acting_user,
-                full_name=row["full_name"],
-                registration_number=row["registration_number"],
-                email=row["email"],
-                department=row.get("department", ""),
-                program=row.get("program", ""),
-                academic_year=row.get("academic_year", ""),
-                phone_number=row.get("phone_number", ""),
-                claimed_residential_category=row.get("claimed_residential_category", User.ClaimedResidentialCategory.UNSPECIFIED),
-                ip_address=ip_address,
-            )
+            with transaction.atomic():
+                create_student_account(
+                    acting_user=acting_user,
+                    full_name=row["full_name"],
+                    registration_number=row["registration_number"],
+                    email=row["email"],
+                    department=row.get("department", ""),
+                    program=row.get("program", ""),
+                    academic_year=row.get("academic_year", ""),
+                    phone_number=row.get("phone_number", ""),
+                    claimed_residential_category=row.get("claimed_residential_category", User.ClaimedResidentialCategory.UNSPECIFIED),
+                    outstanding_fee_amount=row.get("outstanding_fee_amount"),
+                    disciplinary_hold_active=row.get("disciplinary_hold_active"),
+                    disciplinary_hold_reason=row.get("disciplinary_hold_reason", ""),
+                    audit_source=StudentEligibilityAuditLog.Source.CSV_IMPORT,
+                    batch_id=batch_id,
+                    ip_address=ip_address,
+                )
             created_count += 1
         except Exception as e:
             msg = f"Row {row.get('row_index', '?')} ({row.get('email', '?')}): {e}"
@@ -804,11 +1038,426 @@ def process_csv_student_import(
         action="STUDENT_IMPORT_COMPLETED",
         target_type="User",
         target_id="BATCH",
-        change_summary=f"Imported {created_count} student accounts from CSV batch",
+        change_summary=f"Imported {created_count} student accounts from CSV batch {batch_id}",
         ip_address=ip_address,
     )
 
+    if created_count > 0:
+        from apps.exchange.notifications import dispatch_dean_eligibility_alerts
+
+        now_str = timezone.localtime(timezone.now()).strftime("%Y-%m-%d %H:%M")
+        target_url = f"{reverse('accounts:dean_eligibility_audit_list')}?batch_id={batch_id}"
+        dispatch_dean_eligibility_alerts(
+            institution=acting_user.institution,
+            message=(
+                f"CSV student import batch completed by {acting_user.full_name} ({acting_user.primary_role}) "
+                f"at {now_str}: {created_count} student record(s) provisioned with initial fee and disciplinary eligibility records."
+            ),
+            target_url=target_url,
+        )
+
     return created_count, errors
+
+
+@transaction.atomic
+def update_student_fee_disciplinary_status(
+    *,
+    acting_user: User,
+    student: User,
+    outstanding_fee_amount,
+    disciplinary_hold_active,
+    disciplinary_hold_reason: str = "",
+    change_reason: str = "",
+    expected_version: int | None = None,
+    ip_address: str | None = None,
+) -> tuple[User, list[StudentEligibilityAuditLog], list]:
+    """
+    Atomically update a student's outstanding fee amount and disciplinary hold status.
+
+    Enforces:
+    - Warden assigned-hostel scope (derived strictly from active allocation), or
+      existing student-management authority only when unallocated.
+    - Explicit optimistic concurrency control (`expected_version`) under row lock.
+    - Mandatory documented `change_reason` (>= 5 characters).
+    - Atomic immutable `StudentEligibilityAuditLog` entries + sanitized `AuditLog`.
+    - Immediate reservation cleanup if the updated status blocks active non-completed proposals.
+    - Dean in-app oversight alert + post-commit email dispatch.
+    """
+    locked_student = User.objects.select_for_update().get(pk=student.pk)
+
+    allowed, denial_reason = can_edit_student_fee_disciplinary(acting_user, locked_student)
+    if not allowed:
+        raise PermissionDenied(denial_reason)
+
+    if expected_version is not None and int(expected_version) != locked_student.eligibility_version:
+        raise ValidationError(
+            "This student's eligibility record was modified concurrently by another authority. "
+            "Refresh the page and review the current values before submitting again."
+        )
+
+    reason_clean = (change_reason or "").strip()
+    if len(reason_clean) < 5:
+        raise ValidationError({
+            "change_reason": "A documented change reason (minimum 5 characters) is required for every fee or disciplinary hold update."
+        })
+
+    new_fee, new_hold, new_hold_reason = _validate_fee_and_disciplinary_inputs(
+        outstanding_fee_amount=outstanding_fee_amount,
+        disciplinary_hold_active=disciplinary_hold_active,
+        disciplinary_hold_reason=disciplinary_hold_reason,
+    )
+
+    old_fee = locked_student.outstanding_fee_amount
+    old_hold = locked_student.disciplinary_hold_active
+    old_hold_reason = (locked_student.disciplinary_hold_reason or "").strip()
+
+    fee_changed = old_fee != new_fee
+    hold_changed = old_hold != new_hold
+    hold_reason_changed = old_hold_reason != new_hold_reason
+
+    if not (fee_changed or hold_changed or hold_reason_changed):
+        raise ValidationError("No changes were detected in the student's fee or disciplinary status.")
+
+    now = timezone.now()
+    active_hostel = get_student_authoritative_hostel(locked_student)
+    actor_role = acting_user.primary_role
+
+    locked_student.outstanding_fee_amount = new_fee
+    locked_student.disciplinary_hold_active = new_hold
+    locked_student.disciplinary_hold_reason = new_hold_reason
+    locked_student.eligibility_status_updated_at = now
+    locked_student.eligibility_status_updated_by = acting_user
+    locked_student.eligibility_version = (locked_student.eligibility_version or 0) + 1
+    locked_student.save(
+        update_fields=[
+            "outstanding_fee_amount",
+            "disciplinary_hold_active",
+            "disciplinary_hold_reason",
+            "eligibility_status_updated_at",
+            "eligibility_status_updated_by",
+            "eligibility_version",
+            "updated_at",
+        ]
+    )
+
+    if student is not locked_student:
+        student.outstanding_fee_amount = locked_student.outstanding_fee_amount
+        student.disciplinary_hold_active = locked_student.disciplinary_hold_active
+        student.disciplinary_hold_reason = locked_student.disciplinary_hold_reason
+        student.eligibility_status_updated_at = locked_student.eligibility_status_updated_at
+        student.eligibility_status_updated_by_id = locked_student.eligibility_status_updated_by_id
+        student.eligibility_version = locked_student.eligibility_version
+
+    audits: list[StudentEligibilityAuditLog] = []
+    change_types: list[str] = []
+
+    if fee_changed:
+        change_types.append(f"Outstanding Fee ({_format_fee_audit_value(old_fee)} -> {_format_fee_audit_value(new_fee)})")
+        audits.append(
+            _record_eligibility_audit(
+                student=locked_student,
+                institution=locked_student.institution,
+                hostel=active_hostel,
+                field_changed=StudentEligibilityAuditLog.FieldChanged.OUTSTANDING_FEE_AMOUNT,
+                previous_value=_format_fee_audit_value(old_fee),
+                new_value=_format_fee_audit_value(new_fee),
+                change_reason=reason_clean,
+                acting_user=acting_user,
+                acting_role=actor_role,
+                source=StudentEligibilityAuditLog.Source.MANUAL_UPDATE,
+                ip_address=ip_address,
+                timestamp=now,
+            )
+        )
+
+    if hold_changed:
+        change_types.append(f"Disciplinary Hold ({_format_hold_audit_value(old_hold)} -> {_format_hold_audit_value(new_hold)})")
+        audits.append(
+            _record_eligibility_audit(
+                student=locked_student,
+                institution=locked_student.institution,
+                hostel=active_hostel,
+                field_changed=StudentEligibilityAuditLog.FieldChanged.DISCIPLINARY_HOLD_ACTIVE,
+                previous_value=_format_hold_audit_value(old_hold),
+                new_value=_format_hold_audit_value(new_hold),
+                change_reason=reason_clean,
+                acting_user=acting_user,
+                acting_role=actor_role,
+                source=StudentEligibilityAuditLog.Source.MANUAL_UPDATE,
+                ip_address=ip_address,
+                timestamp=now,
+            )
+        )
+
+    if hold_reason_changed:
+        if not hold_changed:
+            change_types.append("Disciplinary Reference Updated")
+        audits.append(
+            _record_eligibility_audit(
+                student=locked_student,
+                institution=locked_student.institution,
+                hostel=active_hostel,
+                field_changed=StudentEligibilityAuditLog.FieldChanged.DISCIPLINARY_HOLD_REASON,
+                previous_value="[Restricted]" if old_hold_reason else "",
+                new_value="[Recorded in restricted staff audit]" if new_hold_reason else "[Cleared]",
+                change_reason=new_hold_reason or reason_clean,
+                acting_user=acting_user,
+                acting_role=actor_role,
+                source=StudentEligibilityAuditLog.Source.MANUAL_UPDATE,
+                ip_address=ip_address,
+                timestamp=now,
+            )
+        )
+
+    # Sanitized AuditLog (never contains sensitive disciplinary_hold_reason narrative)
+    AuditLog.objects.create(
+        acting_user=acting_user,
+        institution=locked_student.institution,
+        action="STUDENT_ELIGIBILITY_UPDATED",
+        target_type="User",
+        target_id=str(locked_student.id),
+        change_summary=(
+            f"Updated exchange eligibility for {locked_student.full_name} ({locked_student.registration_number or locked_student.email}): "
+            f"{'; '.join(change_types)}. Reason: {reason_clean}"
+        ),
+        ip_address=ip_address,
+    )
+
+    # Re-evaluate against configured policies; clean up any active non-completed proposals if blocked.
+    from apps.exchange.eligibility import check_student_exchange_eligibility
+    from apps.exchange.models import ExchangeProposal, ProposalParticipant
+    from apps.exchange.services import cancel_proposal_for_ineligibility_locked
+    from apps.exchange.notifications import dispatch_dean_eligibility_alerts
+
+    eligibility_report = check_student_exchange_eligibility(
+        student=locked_student,
+        today=now.date(),
+    )
+    cancelled_proposals = []
+    if not eligibility_report.is_eligible:
+        active_prop_ids = list(
+            ProposalParticipant.objects.filter(
+                student=locked_student,
+                is_active_reservation=True,
+                proposal__status__in=[
+                    ExchangeProposal.Status.DRAFT,
+                    ExchangeProposal.Status.PENDING_ACCEPTANCE,
+                    ExchangeProposal.Status.ACCEPTED,
+                    ExchangeProposal.Status.PENDING_APPROVAL,
+                    ExchangeProposal.Status.APPROVED,
+                ],
+            )
+            .values_list("proposal_id", flat=True)
+            .distinct()
+        )
+        if active_prop_ids:
+            locked_props = list(
+                ExchangeProposal.objects.select_for_update()
+                .filter(id__in=active_prop_ids)
+                .order_by("id")
+            )
+            block_summary = "; ".join(eligibility_report.reasons)
+            for prop in locked_props:
+                if cancel_proposal_for_ineligibility_locked(
+                    locked_proposal=prop,
+                    reason_message=block_summary,
+                    actor=acting_user,
+                    now=now,
+                    ip_address=ip_address,
+                ):
+                    cancelled_proposals.append(prop)
+
+    # Notify Dean recipients in same institution with sanitized alert and audit detail link
+    primary_audit = audits[0]
+    student_ref = f"{locked_student.full_name} ({locked_student.registration_number or locked_student.email})"
+    change_label = "; ".join(change_types)
+    now_str = timezone.localtime(now).strftime("%Y-%m-%d %H:%M")
+    detail_url = reverse("accounts:dean_eligibility_audit_detail", kwargs={"pk": primary_audit.id})
+    dispatch_dean_eligibility_alerts(
+        institution=locked_student.institution,
+        message=(
+            f"Student {student_ref}: {change_label} updated by "
+            f"{acting_user.full_name} ({actor_role}) at {now_str}."
+        ),
+        target_url=detail_url,
+    )
+
+    return locked_student, audits, cancelled_proposals
+
+
+def initialize_existing_student_eligibility(
+    *,
+    acting_user: User | None = None,
+    dry_run: bool = False,
+    notify_dean: bool = True,
+) -> dict:
+    """
+    Safely and repeatably initialize student records lacking authoritative fee or
+    disciplinary status to administrative defaults (`0.00`, `Inactive`).
+
+    - Never overwrites existing non-null dues or disciplinary hold records.
+    - Reports pre-existing recorded dues (> 0.00) and active holds as preserved exceptions.
+    - Preserves all accounts, allocations, requests, and occupancy history.
+    - Sends one concise batch notification per institution to active Deans (never per-student spam).
+    """
+    student_ids = list(
+        User.objects.filter(groups__name=ROLE_STUDENT)
+        .values_list("id", flat=True)
+        .distinct()
+        .order_by("id")
+    )
+    now = timezone.now()
+    batch_id = uuid.uuid4()
+    actor_role = acting_user.primary_role if acting_user else "System Initialization"
+
+    summary = {
+        "dry_run": dry_run,
+        "batch_id": str(batch_id),
+        "total_students_scanned": len(student_ids),
+        "students_initialized": 0,
+        "fees_initialized": 0,
+        "holds_initialized": 0,
+        "already_initialized": 0,
+        "preserved_exceptions": [],
+    }
+    institution_batch_counts: dict[int, tuple[Institution, int]] = {}
+
+    with transaction.atomic():
+        locked_students = list(
+            User.objects.select_for_update()
+            .filter(id__in=student_ids)
+            .order_by("email")
+        )
+        inst_map = Institution.objects.in_bulk(
+            {s.institution_id for s in locked_students if s.institution_id}
+        )
+        from apps.hostels.models import StudentOccupancy
+
+        active_hostel_map = {
+            occ.student_id: occ.bed.room.floor.block.hostel
+            for occ in StudentOccupancy.objects.filter(
+                student_id__in=student_ids,
+                status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            ).select_related("bed__room__floor__block__hostel")
+        }
+
+        for student in locked_students:
+            student_inst = inst_map.get(student.institution_id) if student.institution_id else None
+            has_preexisting_fee = student.outstanding_fee_amount is not None
+            has_preexisting_hold = student.disciplinary_hold_active is not None
+
+            is_preserved_exception = (
+                (has_preexisting_fee and student.outstanding_fee_amount > Decimal("0.00"))
+                or (has_preexisting_hold and bool(student.disciplinary_hold_active))
+            )
+            if is_preserved_exception:
+                summary["preserved_exceptions"].append(
+                    {
+                        "student_id": str(student.id),
+                        "full_name": student.full_name,
+                        "registration_number": student.registration_number or "",
+                        "email": student.email,
+                        "outstanding_fee_amount": (
+                            f"{student.outstanding_fee_amount:.2f}"
+                            if student.outstanding_fee_amount is not None
+                            else "uninitialized"
+                        ),
+                        "disciplinary_hold_active": student.disciplinary_hold_active,
+                    }
+                )
+
+            init_fee = not has_preexisting_fee
+            init_hold = not has_preexisting_hold
+
+            if not init_fee and not init_hold:
+                summary["already_initialized"] += 1
+                continue
+
+            summary["students_initialized"] += 1
+            if init_fee:
+                summary["fees_initialized"] += 1
+            if init_hold:
+                summary["holds_initialized"] += 1
+
+            if student_inst:
+                _, prev_cnt = institution_batch_counts.get(student.institution_id, (student_inst, 0))
+                institution_batch_counts[student.institution_id] = (student_inst, prev_cnt + 1)
+
+            if dry_run:
+                continue
+
+            update_fields = ["eligibility_status_updated_at", "eligibility_version", "updated_at"]
+            if init_fee:
+                student.outstanding_fee_amount = Decimal("0.00")
+                update_fields.append("outstanding_fee_amount")
+            if init_hold:
+                student.disciplinary_hold_active = False
+                update_fields.append("disciplinary_hold_active")
+
+            student.eligibility_status_updated_at = now
+            student.eligibility_status_updated_by = acting_user
+            if acting_user is not None:
+                update_fields.append("eligibility_status_updated_by")
+            student.eligibility_version = (student.eligibility_version or 0) + 1
+            student.save(update_fields=update_fields)
+
+            active_hostel = active_hostel_map.get(student.id)
+            if init_fee:
+                _record_eligibility_audit(
+                    student=student,
+                    institution=student_inst,
+                    hostel=active_hostel,
+                    field_changed=StudentEligibilityAuditLog.FieldChanged.OUTSTANDING_FEE_AMOUNT,
+                    previous_value="uninitialized",
+                    new_value="0.00",
+                    change_reason=(
+                        "Administrative default initialization for existing student record "
+                        "without prior fee data (not a verified payment clearance)."
+                    ),
+                    acting_user=acting_user,
+                    acting_role=actor_role,
+                    source=StudentEligibilityAuditLog.Source.INITIALIZATION,
+                    batch_id=batch_id,
+                    timestamp=now,
+                )
+            if init_hold:
+                _record_eligibility_audit(
+                    student=student,
+                    institution=student_inst,
+                    hostel=active_hostel,
+                    field_changed=StudentEligibilityAuditLog.FieldChanged.DISCIPLINARY_HOLD_ACTIVE,
+                    previous_value="uninitialized",
+                    new_value="Inactive",
+                    change_reason=(
+                        "Administrative default initialization for existing student record "
+                        "without prior disciplinary hold data (not a disciplinary investigation)."
+                    ),
+                    acting_user=acting_user,
+                    acting_role=actor_role,
+                    source=StudentEligibilityAuditLog.Source.INITIALIZATION,
+                    batch_id=batch_id,
+                    timestamp=now,
+                )
+
+        if not dry_run and notify_dean and institution_batch_counts:
+            from apps.exchange.notifications import dispatch_dean_eligibility_alerts
+
+            now_str = timezone.localtime(now).strftime("%Y-%m-%d %H:%M")
+            batch_url = f"{reverse('accounts:dean_eligibility_audit_list')}?batch_id={batch_id}"
+            for inst, count in institution_batch_counts.values():
+                if inst and count > 0:
+                    dispatch_dean_eligibility_alerts(
+                        institution=inst,
+                        message=(
+                            f"Administrative eligibility initialization completed at {now_str}: "
+                            f"{count} student record(s) initialized with default zero dues / inactive hold "
+                            "(not payment clearance or disciplinary review)."
+                        ),
+                        target_url=batch_url,
+                    )
+
+    summary["preserved_exception_count"] = len(summary["preserved_exceptions"])
+    return summary
 
 
 @transaction.atomic

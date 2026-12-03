@@ -140,18 +140,18 @@ class ExchangeRequestForm(forms.ModelForm):
             "room__room_number",
             "bed_label",
         )
-        self.fields["preferred_hostel"].queryset = Hostel.objects.filter(
+        hostels_qs = Hostel.objects.filter(
             institution=institution,
             status=Hostel.Status.ACTIVE,
             resident_category__in=eligible_categories,
         ).order_by("name")
-        self.fields["preferred_block"].queryset = Block.objects.filter(
+        blocks_qs = Block.objects.filter(
             hostel__institution=institution,
             hostel__status=Hostel.Status.ACTIVE,
             hostel__resident_category__in=eligible_categories,
             is_active=True,
         ).select_related("hostel").order_by("hostel__name", "name")
-        self.fields["preferred_floor"].queryset = Floor.objects.filter(
+        floors_qs = Floor.objects.filter(
             block__hostel__institution=institution,
             block__hostel__status=Hostel.Status.ACTIVE,
             block__hostel__resident_category__in=eligible_categories,
@@ -162,6 +162,41 @@ class ExchangeRequestForm(forms.ModelForm):
             "block__name",
             "floor_number",
         )
+
+        self.fields["preferred_hostel"].queryset = hostels_qs
+        self.fields["preferred_block"].queryset = blocks_qs
+        self.fields["preferred_floor"].queryset = floors_qs
+        self.eligible_hostels_cache = None
+
+        if not self.is_bound:
+            # Evaluate hostels once for both the form widget and _bed_browser_context,
+            # avoiding redundant server-side cursors over all campus blocks/floors on GET.
+            eligible_hostels = list(hostels_qs)
+            self.eligible_hostels_cache = eligible_hostels
+            self.fields["preferred_hostel"].choices = [
+                ("", "---------"),
+                *((str(h.pk), str(h)) for h in eligible_hostels),
+            ]
+
+            inst_hostel_id = getattr(self.instance, "preferred_hostel_id", None)
+            if inst_hostel_id:
+                scoped_blocks = list(blocks_qs.filter(hostel_id=inst_hostel_id))
+                self.fields["preferred_block"].choices = [
+                    ("", "---------"),
+                    *((str(b.pk), str(b)) for b in scoped_blocks),
+                ]
+            else:
+                self.fields["preferred_block"].choices = [("", "---------")]
+
+            inst_block_id = getattr(self.instance, "preferred_block_id", None)
+            if inst_block_id:
+                scoped_floors = list(floors_qs.filter(block_id=inst_block_id))
+                self.fields["preferred_floor"].choices = [
+                    ("", "---------"),
+                    *((str(f.pk), str(f)) for f in scoped_floors),
+                ]
+            else:
+                self.fields["preferred_floor"].choices = [("", "---------")]
 
     def clean_reason(self):
         reason = self.cleaned_data.get("reason", "").strip()

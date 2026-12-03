@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from typing import Protocol
 
 from django.core.exceptions import ValidationError
@@ -53,9 +54,10 @@ class ExternalEligibilityAdapter(Protocol):
 
 class UnavailableExternalEligibilityAdapter:
     """
-    Authoritative default when an institution has not configured an external adapter.
+    Fail-closed stub for environments where an explicit external ERP adapter
+    is unconfigured.
 
-    It never fabricates clearance. Policies requiring verification fail closed
+    Never fabricates clearance. Policies requiring verification fail closed
     with an actionable validation message.
     """
 
@@ -74,6 +76,104 @@ class UnavailableExternalEligibilityAdapter:
             reason="Disciplinary status integration is not configured.",
             status="unavailable",
         )
+
+
+class LocalStudentEligibilityAdapter:
+    """
+    Authoritative database-backed eligibility adapter reading persisted
+    student outstanding dues and disciplinary hold status.
+
+    Fails closed when status fields are uninitialized (`None`) rather than
+    fabricating clearance. Never exposes confidential disciplinary notes into
+    shared eligibility reason strings.
+    """
+
+    def check_fee_status(self, student) -> ExternalStatusResult:
+        fee_amount = getattr(student, "outstanding_fee_amount", None)
+        if fee_amount is None:
+            return ExternalStatusResult(
+                available=False,
+                eligible=False,
+                reason="Outstanding fee status has not been initialized or verified.",
+                status="unknown",
+            )
+        fee_val = Decimal(fee_amount)
+        if fee_val > Decimal("0.00"):
+            return ExternalStatusResult(
+                available=True,
+                eligible=False,
+                reason=f"Outstanding dues: ₹{fee_val:.2f}",
+                status="blocked",
+            )
+        return ExternalStatusResult(
+            available=True,
+            eligible=True,
+            reason="No outstanding dues",
+            status="cleared",
+        )
+
+    def check_disciplinary_status(self, student) -> ExternalStatusResult:
+        hold_active = getattr(student, "disciplinary_hold_active", None)
+        if hold_active is None:
+            return ExternalStatusResult(
+                available=False,
+                eligible=False,
+                reason="Disciplinary hold status has not been initialized or verified.",
+                status="unknown",
+            )
+        if hold_active:
+            return ExternalStatusResult(
+                available=True,
+                eligible=False,
+                reason="Active disciplinary hold on student account.",
+                status="blocked",
+            )
+        return ExternalStatusResult(
+            available=True,
+            eligible=True,
+            reason="No active disciplinary hold",
+            status="cleared",
+        )
+
+
+class AuthoritativeEligibilityAdapter:
+    """
+    Composite eligibility adapter enforcing strict non-override precedence between
+    locally recorded authoritative values and an external ERP integration adapter:
+
+    1. **Known Local Block Always Wins**: If local `outstanding_fee_amount > 0.00`
+       or local `disciplinary_hold_active is True`, the student is blocked immediately.
+       No external or fallback adapter may silently clear a known local hold or due.
+    2. **External ERP Precedence When Local Is Non-Blocking**: When an explicit
+       external adapter is supplied and local fields do not show an active block,
+       the external adapter's status (`cleared`, `blocked`, `unknown`, `unavailable`)
+       is enforced fail-closed.
+    """
+
+    def __init__(self, external_adapter: ExternalEligibilityAdapter):
+        self.local_adapter = LocalStudentEligibilityAdapter()
+        self.external_adapter = external_adapter
+
+    def check_fee_status(self, student) -> ExternalStatusResult:
+        local_res = self.local_adapter.check_fee_status(student)
+        if local_res.status == "blocked":
+            return local_res
+        return self.external_adapter.check_fee_status(student)
+
+    def check_disciplinary_status(self, student) -> ExternalStatusResult:
+        local_res = self.local_adapter.check_disciplinary_status(student)
+        if local_res.status == "blocked":
+            return local_res
+        return self.external_adapter.check_disciplinary_status(student)
+
+
+def resolve_eligibility_adapter(
+    status_adapter: ExternalEligibilityAdapter | None = None,
+) -> ExternalEligibilityAdapter:
+    """Return LocalStudentEligibilityAdapter or wrap explicit external adapter safely."""
+    if status_adapter is None:
+        return LocalStudentEligibilityAdapter()
+    return AuthoritativeEligibilityAdapter(status_adapter)
 
 
 REQUIRED_EXCHANGE_POLICY_KEYS = (
@@ -165,7 +265,7 @@ def check_student_exchange_eligibility(
     """
     preferences = preferences or {}
     today = today or timezone.localdate()
-    status_adapter = status_adapter or UnavailableExternalEligibilityAdapter()
+    status_adapter = resolve_eligibility_adapter(status_adapter)
     checks: list[EligibilityCheckItem] = []
 
     # 1. Institutional Policy Configuration Check

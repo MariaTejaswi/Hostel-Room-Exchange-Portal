@@ -86,8 +86,74 @@
             {% endif %}
         </div>
 
-        <!-- Right: Editable Details Form -->
-        <div class="lg:col-span-2">
+        <!-- Right: Editable Details Form & Student Exchange Eligibility -->
+        <div class="lg:col-span-2 space-y-6">
+            {% if is_student %}
+            <section class="card border border-[#E8DED4] bg-white rounded-xl sm:rounded-2xl overflow-hidden shadow-2xs" aria-labelledby="exchange-eligibility-heading">
+                <div class="card-header border-b border-[#E8DED4] flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <h2 id="exchange-eligibility-heading" class="text-base font-bold text-[#35251F]">Exchange Eligibility</h2>
+                        <p class="text-xs text-[#8A7B72]">Read-only institutional fee clearance and disciplinary hold status governing hostel exchanges.</p>
+                    </div>
+                    {% if eligibility_report and eligibility_report.is_eligible %}
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-600"></span>
+                        <span>Clear for Exchange</span>
+                    </span>
+                    {% else %}
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                        <span class="w-1.5 h-1.5 rounded-full bg-amber-600"></span>
+                        <span>Blocked / Action Needed</span>
+                    </span>
+                    {% endif %}
+                </div>
+
+                <div class="p-5 sm:p-6 space-y-4">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                        <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                            <span class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72] block">Outstanding Fee Amount</span>
+                            <span class="text-sm font-bold text-[#35251F] mt-1 block">{{ request.user.fee_status_display }}</span>
+                        </div>
+                        <div class="p-3.5 rounded-xl bg-[#FAF4EB] border border-[#E8DED4]">
+                            <span class="text-[10px] font-bold uppercase tracking-wider text-[#8A7B72] block">Disciplinary Hold</span>
+                            <span class="text-sm font-bold {% if request.user.disciplinary_hold_active %}text-red-700{% else %}text-[#35251F]{% endif %} mt-1 block">{{ request.user.disciplinary_hold_display }}</span>
+                        </div>
+                    </div>
+
+                    {% if eligibility_report %}
+                        {% if eligibility_report.is_eligible %}
+                        <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-emerald-900">
+                            All active exchange eligibility policy checks are satisfied.
+                        </div>
+                        {% else %}
+                        <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1.5">
+                            <p class="font-bold">Exchange Blocked Under Current Institution Policy</p>
+                            <ul class="list-disc list-inside space-y-0.5 text-amber-900">
+                                {% for reason in eligibility_report.reasons %}
+                                <li>{{ reason }}</li>
+                                {% endfor %}
+                            </ul>
+                        </div>
+                        {% endif %}
+                    {% endif %}
+
+                    <div class="pt-2 border-t border-[#E8DED4] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8A7B72]">
+                        <span>
+                            Last Updated:
+                            {% if request.user.eligibility_status_updated_at %}
+                            <strong class="text-[#49372F]">{{ request.user.eligibility_status_updated_at|date:"M d, Y H:i" }}</strong>
+                            {% else %}
+                            <span>Not initialized</span>
+                            {% endif %}
+                        </span>
+                        {% if request.user.eligibility_status_updated_by %}
+                        <span>Updated by: <strong class="text-[#49372F]">{{ request.user.eligibility_status_updated_by.full_name }}</strong></span>
+                        {% endif %}
+                    </div>
+                </div>
+            </section>
+            {% endif %}
+
             <div class="card">
                 <div class="card-header border-b {% if is_student %}border-[#E8DED4]{% else %}border-slate-100{% endif %}">
                     <div>

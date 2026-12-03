@@ -762,6 +762,7 @@ class Notification(TimeStampedModel):
         REQUEST_EXPIRED = "request_expired", "Request Expired"
         PROPOSAL_EXPIRED = "proposal_expired", "Proposal Expired"
         TRANSFER_COMPLETED = "transfer_completed", "Transfer Completed"
+        ELIGIBILITY_ALERT = "eligibility_alert", "Eligibility Oversight Alert"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     recipient = models.ForeignKey(
@@ -771,6 +772,7 @@ class Notification(TimeStampedModel):
     )
     notification_type = models.CharField(max_length=30, choices=NotificationType.choices)
     message = models.TextField()
+    target_url = models.CharField(max_length=255, blank=True, default="")
     exchange_request = models.ForeignKey(
         ExchangeRequest,
         on_delete=models.CASCADE,

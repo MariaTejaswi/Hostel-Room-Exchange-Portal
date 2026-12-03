@@ -1,5 +1,5 @@
 import logging
-from django.db.models import Subquery, OuterRef, Count, Q, F, Value, IntegerField
+from django.db.models import Subquery, OuterRef, Count, Q, F, Value, IntegerField, Exists
 from django.db.models.functions import Coalesce
 from django.core.paginator import Paginator
 from apps.accounts.models import User
@@ -514,19 +514,18 @@ def get_student_dashboard_context(user: User) -> dict:
     occupancy = get_student_active_occupancy(user)
     room_beds = []
     if occupancy:
+        active_occ_exists = StudentOccupancy.objects.filter(
+            bed_id=OuterRef("pk"),
+            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+        )
         room_beds = list(
             Bed.objects.filter(room_id=occupancy.bed.room_id, is_active=True)
+            .annotate(has_active_occ=Exists(active_occ_exists))
             .order_by("bed_label", "id")
-        )
-        occupied_bed_ids = set(
-            StudentOccupancy.objects.filter(
-                bed_id__in=[bed.id for bed in room_beds],
-                status=StudentOccupancy.OccupancyStatus.ACTIVE,
-            ).values_list("bed_id", flat=True)
         )
         for bed in room_beds:
             bed.is_current_student_bed = bed.id == occupancy.bed_id
-            bed.has_active_occupancy = bed.id in occupied_bed_ids
+            bed.has_active_occupancy = bool(bed.has_active_occ)
     history = (
         StudentOccupancy.objects.filter(student=user)
         .exclude(status=StudentOccupancy.OccupancyStatus.ACTIVE)

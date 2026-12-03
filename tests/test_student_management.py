@@ -101,6 +101,8 @@ def test_sysadmin_can_create_student_account(pure_sysadmin, institution):
         academic_year=User.AcademicYear.YEAR_1,
         phone_number="+91 9876543210",
         claimed_residential_category=User.ClaimedResidentialCategory.MALE,
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     assert student.id is not None
@@ -143,6 +145,8 @@ def test_unauthorized_roles_denied_from_managing_students(
                 full_name="Illegal Student",
                 registration_number=f"REG-{user.id}",
                 email=f"illegal-{user.id}@apex.test",
+                outstanding_fee_amount="0.00",
+                disciplinary_hold_active=False,
             )
 
 
@@ -162,6 +166,8 @@ def test_cross_institution_isolation(pure_sysadmin, other_institution, roles):
         full_name="Foreign Student",
         registration_number="FOR-001",
         email="foreign@other.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     # pure_sysadmin (institution A) cannot edit or deactivate other_student (institution B)
@@ -190,6 +196,8 @@ def test_duplicate_email_and_registration_rejected(pure_sysadmin, institution):
         full_name="Original Student",
         registration_number="REG-ORIG",
         email="orig@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     # Duplicate email
@@ -199,6 +207,8 @@ def test_duplicate_email_and_registration_rejected(pure_sysadmin, institution):
             full_name="Duplicate Email",
             registration_number="REG-NEW",
             email="orig@apex.test",
+            outstanding_fee_amount="0.00",
+            disciplinary_hold_active=False,
         )
     assert "email" in str(exc.value).lower()
 
@@ -209,6 +219,8 @@ def test_duplicate_email_and_registration_rejected(pure_sysadmin, institution):
             full_name="Duplicate Reg",
             registration_number="REG-ORIG",
             email="different@apex.test",
+            outstanding_fee_amount="0.00",
+            disciplinary_hold_active=False,
         )
     assert "registration" in str(exc.value).lower()
 
@@ -221,6 +233,8 @@ def test_account_creation_and_editing_never_allocates_bed(pure_sysadmin, institu
         full_name="Bedless Student",
         registration_number="2024CS002",
         email="bedless@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     assert student.current_occupancy is None
@@ -250,6 +264,8 @@ def test_only_hostel_admin_can_verify_residential_eligibility(
         registration_number="2024CS003",
         email="awaiting@apex.test",
         claimed_residential_category=User.ClaimedResidentialCategory.MALE,
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     assert student.residential_eligibility == User.ResidentialEligibility.UNVERIFIED
@@ -293,6 +309,8 @@ def test_eligibility_change_blocked_when_conflicting_with_active_occupancy(
         full_name="Male Resident",
         registration_number="2024CS004",
         email="male.resident@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     # Verify as Male first
@@ -333,6 +351,8 @@ def test_first_time_password_setup_flow(pure_sysadmin, institution, client):
         full_name="New Student",
         registration_number="2024CS005",
         email="new.student@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     token = default_token_generator.make_token(student)
@@ -376,6 +396,8 @@ def test_student_deactivation_blocks_login_and_warns_on_occupancy(
         full_name="Deactivatable Student",
         registration_number="2024CS006",
         email="deactivatable@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     verify_student_eligibility(
         acting_user=admin_user,
@@ -425,9 +447,9 @@ def test_student_deactivation_blocks_login_and_warns_on_occupancy(
 def test_csv_import_preview_makes_no_writes(pure_sysadmin, institution):
     """CSV validation preview analyzes rows and reports counts without writing to the database."""
     csv_content = (
-        "full_name,registration_number,email,department,program,academic_year,phone_number,claimed_residential_category\n"
-        "Preview Student 1,2024CSV01,p1@apex.test,Computer Science,B.Tech,first_year,+91 9999900001,male\n"
-        "Preview Student 2,2024CSV02,p2@apex.test,Electrical Engineering,B.Tech,first_year,+91 9999900002,female\n"
+        "full_name,registration_number,email,department,program,academic_year,phone_number,claimed_residential_category,outstanding_fee_amount,disciplinary_hold_active,disciplinary_hold_reason\n"
+        "Preview Student 1,2024CSV01,p1@apex.test,Computer Science,B.Tech,first_year,+91 9999900001,male,0.00,inactive,\n"
+        "Preview Student 2,2024CSV02,p2@apex.test,Electrical Engineering,B.Tech,first_year,+91 9999900002,female,500.00,inactive,\n"
     )
 
     initial_count = User.objects.filter(institution=institution).count()
@@ -450,9 +472,9 @@ def test_csv_import_preview_makes_no_writes(pure_sysadmin, institution):
 def test_csv_import_processing_and_duplicate_resilience(pure_sysadmin, institution):
     """Confirming CSV import provisions accounts; re-importing the file creates no duplicates."""
     csv_content = (
-        "full_name,registration_number,email,department,program,academic_year,phone_number,claimed_residential_category\n"
-        "Roster Student A,2024CSV10,ra@apex.test,Computer Science,B.Tech,first_year,,male\n"
-        "Roster Student B,2024CSV11,rb@apex.test,Mechanical Engineering,B.Tech,second_year,,female\n"
+        "full_name,registration_number,email,department,program,academic_year,phone_number,claimed_residential_category,outstanding_fee_amount,disciplinary_hold_active,disciplinary_hold_reason\n"
+        "Roster Student A,2024CSV10,ra@apex.test,Computer Science,B.Tech,first_year,,male,0.00,inactive,\n"
+        "Roster Student B,2024CSV11,rb@apex.test,Mechanical Engineering,B.Tech,second_year,,female,0.00,inactive,\n"
     )
 
     summary = validate_csv_student_import(
@@ -492,6 +514,8 @@ def test_unverified_students_excluded_from_warden_allocation(
         full_name="Unverified Allocation Candidate",
         registration_number="2024CS007",
         email="unverified.candidate@apex.test",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     # 1. Selector check: unverified student must NOT appear in eligible unallocated students
@@ -533,6 +557,9 @@ def test_sysadmin_views_render_and_mutate_successfully(pure_sysadmin, institutio
         "academic_year": "1st Year",
         "phone_number": "+91 9123456780",
         "claimed_residential_category": "male",
+        "outstanding_fee_amount": "0.00",
+        "disciplinary_hold_status": "inactive",
+        "disciplinary_hold_reason": "",
     })
     assert resp.status_code == 302
     created_student = User.objects.get(registration_number="2024CS999")
@@ -604,6 +631,8 @@ def test_hostel_admin_eligibility_views(admin_user, pure_sysadmin, institution, 
         registration_number="2024CS888",
         email="queue.student@apex.test",
         claimed_residential_category="male",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     client.force_login(admin_user)
@@ -642,6 +671,8 @@ def test_student_dashboard_displays_unverified_and_verified_states(
         registration_number="2024CS777",
         email="dashboard.student@apex.test",
         claimed_residential_category="male",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
 
     client.force_login(student)
@@ -693,6 +724,8 @@ def test_student_directory_filtering_and_rendering(pure_sysadmin, institution, c
         registration_number="REG-F01",
         email="aarav.sharma@apex.test",
         claimed_residential_category="male",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     s_unverified_2 = create_student_account(
         acting_user=pure_sysadmin,
@@ -700,6 +733,8 @@ def test_student_directory_filtering_and_rendering(pure_sysadmin, institution, c
         registration_number="REG-F02",
         email="ananya.iyer@apex.test",
         claimed_residential_category="female",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     s_verified_male = create_student_account(
         acting_user=pure_sysadmin,
@@ -707,6 +742,8 @@ def test_student_directory_filtering_and_rendering(pure_sysadmin, institution, c
         registration_number="REG-F03",
         email="bhuvan.patel@apex.test",
         claimed_residential_category="male",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     s_verified_male.residential_eligibility = User.ResidentialEligibility.MALE
     s_verified_male.save(update_fields=["residential_eligibility"])
@@ -717,6 +754,8 @@ def test_student_directory_filtering_and_rendering(pure_sysadmin, institution, c
         registration_number="REG-F04",
         email="chitra.nair@apex.test",
         claimed_residential_category="female",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     s_verified_female.residential_eligibility = User.ResidentialEligibility.FEMALE
     s_verified_female.save(update_fields=["residential_eligibility"])
@@ -727,6 +766,8 @@ def test_student_directory_filtering_and_rendering(pure_sysadmin, institution, c
         registration_number="REG-F05",
         email="dinesh.verma@apex.test",
         claimed_residential_category="male",
+        outstanding_fee_amount="0.00",
+        disciplinary_hold_active=False,
     )
     s_inactive.is_active = False
     s_inactive.save(update_fields=["is_active"])

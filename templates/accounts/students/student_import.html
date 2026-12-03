@@ -33,7 +33,8 @@
             <h2 class="text-sm font-semibold text-slate-900 uppercase tracking-wider mb-2">Import Guidelines & Requirements</h2>
             <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-2">
                 <p>• <strong>File Format:</strong> UTF-8 encoded <code>.csv</code> file (maximum 500 rows, up to 2MB).</p>
-                <p>• <strong>Required Columns:</strong> <code>full_name</code>, <code>registration_number</code>, <code>email</code>.</p>
+                <p>• <strong>Required Columns:</strong> <code>full_name</code>, <code>registration_number</code>, <code>email</code>, <code>outstanding_fee_amount</code> (non-negative decimal, e.g. <code>0.00</code>), <code>disciplinary_hold_active</code> (<code>active</code> or <code>inactive</code>).</p>
+                <p>• <strong>Conditionally Required:</strong> <code>disciplinary_hold_reason</code> (required whenever <code>disciplinary_hold_active</code> is <code>active</code>).</p>
                 <p>• <strong>Optional Columns:</strong> <code>department</code>, <code>program</code>, <code>academic_year</code>, <code>phone_number</code>, <code>claimed_residential_category</code> (male / female / unspecified).</p>
                 <p>• <strong>Safety Guarantee:</strong> Uploading the file parses and validates all rows <em>without writing to the database</em>. You will see a detailed preview before confirming the import.</p>
                 <p>• <strong>Allocation Isolation:</strong> Accounts are created with unverified residential eligibility. No bed or room is allocated during CSV import.</p>
@@ -135,18 +136,22 @@
                             <th class="px-4 py-2.5">Department</th>
                             <th class="px-4 py-2.5">Program</th>
                             <th class="px-4 py-2.5">Claimed Category</th>
+                            <th class="px-4 py-2.5">Outstanding Fees</th>
+                            <th class="px-4 py-2.5">Disciplinary Hold</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">
                         {% for row in preview_data.valid_rows %}
                         <tr class="hover:bg-slate-50/60">
-                            <td class="px-4 py-2 font-mono text-slate-400">#{{ row.row_number }}</td>
+                            <td class="px-4 py-2 font-mono text-slate-400">#{{ row.row_number|default:row.row_index }}</td>
                             <td class="px-4 py-2 font-semibold text-slate-900">{{ row.full_name }}</td>
                             <td class="px-4 py-2 font-mono">{{ row.registration_number }}</td>
                             <td class="px-4 py-2">{{ row.email }}</td>
                             <td class="px-4 py-2">{{ row.department|default:"—" }}</td>
                             <td class="px-4 py-2">{{ row.program|default:"—" }}</td>
                             <td class="px-4 py-2 capitalize">{{ row.claimed_residential_category|default:"unspecified" }}</td>
+                            <td class="px-4 py-2 font-mono">₹{{ row.outstanding_fee_amount }}</td>
+                            <td class="px-4 py-2">{% if row.disciplinary_hold_active %}Active{% else %}Inactive{% endif %}</td>
                         </tr>
                         {% endfor %}
                     </tbody>

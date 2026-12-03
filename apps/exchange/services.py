@@ -42,6 +42,126 @@ from .notifications import dispatch_proposal_notification
 logger = logging.getLogger(__name__)
 
 
+class _ProposalIneligibilityAbort(Exception):
+    """Internal control-flow signal to roll back optimistic proposal mutation before cleanup."""
+
+    def __init__(self, reason_message: str):
+        self.reason_message = reason_message
+
+
+def cancel_proposal_for_ineligibility_locked(
+    *,
+    locked_proposal: ExchangeProposal,
+    reason_message: str,
+    actor=None,
+    now=None,
+    ip_address=None,
+) -> bool:
+    """
+    Safely cancel a non-completed active ExchangeProposal when a participant becomes
+    ineligible under institutional fee/disciplinary/eligibility rules.
+
+    Releases all workflow reservations (`is_active_reservation=False`), reverts
+    unexpired requests with active occupancy back to OPEN/WAITING so innocent
+    partners can rematch, records an AuditLog, and notifies participants without
+    exposing confidential disciplinary details.
+    Never modifies COMPLETED proposals.
+    """
+    now = now or timezone.now()
+    if locked_proposal.status == ExchangeProposal.Status.COMPLETED:
+        return False
+    if locked_proposal.status not in (
+        ExchangeProposal.Status.DRAFT,
+        ExchangeProposal.Status.PENDING_ACCEPTANCE,
+        ExchangeProposal.Status.ACCEPTED,
+        ExchangeProposal.Status.PENDING_APPROVAL,
+        ExchangeProposal.Status.APPROVED,
+    ):
+        return False
+
+    locked_proposal.status = ExchangeProposal.Status.CANCELLED
+    locked_proposal.save(update_fields=["status", "updated_at"])
+
+    ProposalParticipant.objects.filter(proposal=locked_proposal).update(
+        is_active_reservation=False
+    )
+
+    all_parts = list(
+        locked_proposal.participants.select_related("exchange_request", "student")
+    )
+    for p in all_parts:
+        req = p.exchange_request
+        if req and req.status in (
+            ExchangeRequest.Status.MATCHED,
+            ExchangeRequest.Status.PENDING_APPROVAL,
+        ):
+            has_active_occ = StudentOccupancy.objects.filter(
+                student_id=p.student_id,
+                status=StudentOccupancy.OccupancyStatus.ACTIVE,
+            ).exists()
+            is_req_expired = req.expires_at and req.expires_at <= now
+            if not is_req_expired and has_active_occ:
+                req.status = ExchangeRequest.Status.OPEN
+                req.matching_status = ExchangeRequest.MatchingStatus.WAITING
+            elif is_req_expired:
+                req.status = ExchangeRequest.Status.EXPIRED
+            req.save(update_fields=["status", "matching_status", "updated_at"])
+
+    AuditLog.objects.create(
+        acting_user=actor,
+        institution=locked_proposal.institution,
+        action="EXCHANGE_PROPOSAL_CANCELLED_INELIGIBLE",
+        target_type="ExchangeProposal",
+        target_id=str(locked_proposal.id),
+        change_summary=(
+            f"Proposal {locked_proposal.id} cancelled and workflow reservations released "
+            f"due to participant eligibility block: {reason_message}"
+        ),
+        ip_address=ip_address,
+    )
+
+    for p in all_parts:
+        dispatch_proposal_notification(
+            recipient=p.student,
+            notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+            message=(
+                "An active room exchange proposal was cancelled and your reservation was released "
+                "because a participant eligibility requirement is no longer met."
+            ),
+            proposal=locked_proposal,
+            exchange_request=p.exchange_request,
+            now=now,
+        )
+
+    return True
+
+
+def cancel_proposal_for_ineligibility(
+    *,
+    proposal_id,
+    reason_message: str,
+    actor=None,
+    now=None,
+    ip_address=None,
+) -> bool:
+    """Lock and cancel an uncompleted ExchangeProposal in its own atomic transaction."""
+    with transaction.atomic():
+        locked_proposal = (
+            ExchangeProposal.objects.select_for_update()
+            .filter(id=proposal_id)
+            .first()
+        )
+        if not locked_proposal:
+            return False
+        return cancel_proposal_for_ineligibility_locked(
+            locked_proposal=locked_proposal,
+            reason_message=reason_message,
+            actor=actor,
+            now=now,
+            ip_address=ip_address,
+        )
+
+
 def _notify_proposal_approval_authorities(*, proposal, now=None):
     """Notify only the users who may decide the proposal under its authority scope."""
     now = now or timezone.now()
@@ -149,6 +269,15 @@ def create_exchange_request(
     )
     if locked_occupancy is None:
         raise ValidationError("An active room allocation is required to create an exchange request.")
+
+    # Synchronize fresh eligibility columns from the locked occupancy's student row
+    fresh_student = locked_occupancy.student
+    student.outstanding_fee_amount = fresh_student.outstanding_fee_amount
+    student.disciplinary_hold_active = fresh_student.disciplinary_hold_active
+    student.disciplinary_hold_reason = fresh_student.disciplinary_hold_reason
+    student.eligibility_status_updated_at = fresh_student.eligibility_status_updated_at
+    student.eligibility_status_updated_by_id = fresh_student.eligibility_status_updated_by_id
+    student.eligibility_version = fresh_student.eligibility_version
 
     if ExchangeRequest.objects.filter(
         student=student,
@@ -998,9 +1127,10 @@ def activate_exchange_proposal(
                 )
 
         # 4. Student eligibility checks (cooling-off, fees, disciplinary holds)
+        locked_students_map = {u.id: u for u in locked_students}
         for p in participants:
             report = check_student_exchange_eligibility(
-                student=p.student,
+                student=locked_students_map[p.student_id],
                 occupancy=p.current_occupancy,
                 status_adapter=status_adapter,
                 today=(now.date() if now else None),
@@ -1101,6 +1231,7 @@ def respond_to_proposal(
     action: str,
     now=None,
     ip_address=None,
+    status_adapter=None,
 ) -> tuple[ProposalParticipant, ExchangeProposal]:
     """
     Record an individual participant's acceptance or decline for a pending proposal.
@@ -1150,167 +1281,205 @@ def respond_to_proposal(
             f"This exchange proposal is not awaiting acceptance (current status: {proposal.get_status_display()})."
         )
 
-    with transaction.atomic():
-        proposal = ExchangeProposal.objects.select_for_update().get(id=proposal_id)
-        participant = ProposalParticipant.objects.select_for_update().get(
-            proposal=proposal,
-            student=student,
-        )
-
-        # Re-check under lock
-        if proposal.expires_at and proposal.expires_at <= now and proposal.status == ExchangeProposal.Status.PENDING_ACCEPTANCE:
-            expire_single_proposal(proposal, now=now)
-            raise ValidationError("This exchange proposal has expired and can no longer be accepted or declined.")
-
-        if proposal.status != ExchangeProposal.Status.PENDING_ACCEPTANCE:
-            raise ValidationError(
-                f"This exchange proposal is not awaiting acceptance (current status: {proposal.get_status_display()})."
-            )
-
-        # Idempotence: if student already gave the same response
-        if action == "accept" and participant.response_status == ProposalParticipant.ResponseStatus.ACCEPTED:
-            return participant, proposal
-        if action == "decline" and participant.response_status == ProposalParticipant.ResponseStatus.DECLINED:
-            return participant, proposal
-
-        if participant.response_status != ProposalParticipant.ResponseStatus.PENDING:
-            raise ValidationError(f"You have already {participant.response_status} this proposal.")
-
-        if action == "decline":
-            participant.response_status = ProposalParticipant.ResponseStatus.DECLINED
-            participant.responded_at = now
-            participant.save(update_fields=["response_status", "responded_at", "updated_at"])
-
-            proposal.status = ExchangeProposal.Status.CANCELLED
-            proposal.save(update_fields=["status", "updated_at"])
-
-            # Release reservations for all participants in this proposal
-            ProposalParticipant.objects.filter(proposal=proposal).update(is_active_reservation=False)
-
-            # Revert unexpired requests back to OPEN
-            all_parts = list(proposal.participants.select_related("exchange_request", "student"))
-            for p in all_parts:
-                req = p.exchange_request
-                if req and req.status == ExchangeRequest.Status.MATCHED:
-                    has_active_occ = StudentOccupancy.objects.filter(
-                        student=p.student,
-                        status=StudentOccupancy.OccupancyStatus.ACTIVE,
-                    ).exists()
-                    is_req_expired = req.expires_at and req.expires_at <= now
-                    if not is_req_expired and has_active_occ:
-                        req.status = ExchangeRequest.Status.OPEN
-                        req.matching_status = ExchangeRequest.MatchingStatus.WAITING
-                    elif is_req_expired:
-                        req.status = ExchangeRequest.Status.EXPIRED
-                    req.save(update_fields=["status", "matching_status", "updated_at"])
-
-            AuditLog.objects.create(
-                acting_user=student,
-                institution=proposal.institution,
-                action="EXCHANGE_PROPOSAL_DECLINED",
-                target_type="ExchangeProposal",
-                target_id=str(proposal.id),
-                change_summary=f"Participant declined proposal {proposal.id}. Proposal cancelled and reservations released.",
-                ip_address=ip_address,
-            )
-
-            record_cycle_suppression(proposal=proposal, reason="declined", now=now)
-            schedule_institution_matching(
-                institution_id=proposal.institution_id,
-                trigger_reason="proposal_declined",
-                trigger_proposal_id=proposal.id,
-            )
-
-            for p in all_parts:
-                dispatch_proposal_notification(
-                    recipient=p.student,
-                    notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
-                    message="Room exchange proposal was cancelled because a participant declined.",
-                    proposal=proposal,
-                    exchange_request=p.exchange_request,
-                    now=now,
-                )
-
-            return participant, proposal
-
-        elif action == "accept":
-            if ProposalParticipant.objects.filter(
+    try:
+        with transaction.atomic():
+            proposal = ExchangeProposal.objects.select_for_update().get(id=proposal_id)
+            participant = ProposalParticipant.objects.select_for_update().get(
+                proposal=proposal,
                 student=student,
-                response_status=ProposalParticipant.ResponseStatus.ACCEPTED,
-                is_active_reservation=True,
-            ).exclude(proposal=proposal).exists():
-                raise ValidationError("You already hold an active accepted reservation in another exchange proposal.")
-
-            participant.response_status = ProposalParticipant.ResponseStatus.ACCEPTED
-            participant.is_active_reservation = True
-            participant.responded_at = now
-            participant.save(update_fields=["response_status", "is_active_reservation", "responded_at", "updated_at"])
-
-            AuditLog.objects.create(
-                acting_user=student,
-                institution=proposal.institution,
-                action="EXCHANGE_PROPOSAL_ACCEPTED",
-                target_type="ExchangeProposal",
-                target_id=str(proposal.id),
-                change_summary=f"Participant accepted proposal {proposal.id}.",
-                ip_address=ip_address,
             )
 
-            # Check if all participants accepted
-            all_parts = list(proposal.participants.select_related("student", "exchange_request"))
-            for p in all_parts:
-                if p.student_id == student.id:
-                    message = "Your acceptance has been recorded. Waiting for all participants to respond."
-                else:
-                    message = (
-                        f"{student.full_name} accepted the room exchange proposal. "
-                        "Waiting for all participants to respond."
-                    )
-                dispatch_proposal_notification(
-                    recipient=p.student,
-                    notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
-                    message=message,
-                    proposal=proposal,
-                    exchange_request=p.exchange_request,
-                    now=now,
+            # Re-check under lock
+            if proposal.expires_at and proposal.expires_at <= now and proposal.status == ExchangeProposal.Status.PENDING_ACCEPTANCE:
+                expire_single_proposal(proposal, now=now)
+                raise ValidationError("This exchange proposal has expired and can no longer be accepted or declined.")
+
+            if proposal.status != ExchangeProposal.Status.PENDING_ACCEPTANCE:
+                raise ValidationError(
+                    f"This exchange proposal is not awaiting acceptance (current status: {proposal.get_status_display()})."
                 )
 
-            all_accepted = all(
-                p.response_status == ProposalParticipant.ResponseStatus.ACCEPTED
-                for p in all_parts
-            )
+            # Idempotence: if student already gave the same response
+            if action == "accept" and participant.response_status == ProposalParticipant.ResponseStatus.ACCEPTED:
+                return participant, proposal
+            if action == "decline" and participant.response_status == ProposalParticipant.ResponseStatus.DECLINED:
+                return participant, proposal
 
-            if all_accepted:
-                # Unanimous acceptance advances to PENDING_APPROVAL
-                proposal.status = ExchangeProposal.Status.PENDING_APPROVAL
-                proposal.accepted_at = now
-                proposal.save(update_fields=["status", "accepted_at", "updated_at"])
+            if participant.response_status != ProposalParticipant.ResponseStatus.PENDING:
+                raise ValidationError(f"You have already {participant.response_status} this proposal.")
+
+            if action == "decline":
+                participant.response_status = ProposalParticipant.ResponseStatus.DECLINED
+                participant.responded_at = now
+                participant.save(update_fields=["response_status", "responded_at", "updated_at"])
+
+                proposal.status = ExchangeProposal.Status.CANCELLED
+                proposal.save(update_fields=["status", "updated_at"])
+
+                # Release reservations for all participants in this proposal
+                ProposalParticipant.objects.filter(proposal=proposal).update(is_active_reservation=False)
+
+                # Revert unexpired requests back to OPEN
+                all_parts = list(proposal.participants.select_related("exchange_request", "student"))
+                for p in all_parts:
+                    req = p.exchange_request
+                    if req and req.status == ExchangeRequest.Status.MATCHED:
+                        has_active_occ = StudentOccupancy.objects.filter(
+                            student=p.student,
+                            status=StudentOccupancy.OccupancyStatus.ACTIVE,
+                        ).exists()
+                        is_req_expired = req.expires_at and req.expires_at <= now
+                        if not is_req_expired and has_active_occ:
+                            req.status = ExchangeRequest.Status.OPEN
+                            req.matching_status = ExchangeRequest.MatchingStatus.WAITING
+                        elif is_req_expired:
+                            req.status = ExchangeRequest.Status.EXPIRED
+                        req.save(update_fields=["status", "matching_status", "updated_at"])
 
                 AuditLog.objects.create(
                     acting_user=student,
                     institution=proposal.institution,
-                    action="EXCHANGE_PROPOSAL_AWAITING_APPROVAL",
+                    action="EXCHANGE_PROPOSAL_DECLINED",
                     target_type="ExchangeProposal",
                     target_id=str(proposal.id),
-                    change_summary=(
-                        f"All {proposal.cycle_length} participants accepted proposal {proposal.id}. "
-                        f"Proposal advanced to pending authority approval."
-                    ),
+                    change_summary=f"Participant declined proposal {proposal.id}. Proposal cancelled and reservations released.",
                     ip_address=ip_address,
+                )
+
+                record_cycle_suppression(proposal=proposal, reason="declined", now=now)
+                schedule_institution_matching(
+                    institution_id=proposal.institution_id,
+                    trigger_reason="proposal_declined",
+                    trigger_proposal_id=proposal.id,
                 )
 
                 for p in all_parts:
                     dispatch_proposal_notification(
                         recipient=p.student,
-                        notification_type=Notification.NotificationType.APPROVAL_UPDATED,
-                        message="All participants have accepted the exchange proposal. It has now been submitted for authority approval.",
+                        notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+                        message="Room exchange proposal was cancelled because a participant declined.",
                         proposal=proposal,
                         exchange_request=p.exchange_request,
                         now=now,
                     )
-                _notify_proposal_approval_authorities(proposal=proposal, now=now)
 
-            return participant, proposal
+                return participant, proposal
+
+            elif action == "accept":
+                if ProposalParticipant.objects.filter(
+                    student=student,
+                    response_status=ProposalParticipant.ResponseStatus.ACCEPTED,
+                    is_active_reservation=True,
+                ).exclude(proposal=proposal).exists():
+                    raise ValidationError("You already hold an active accepted reservation in another exchange proposal.")
+
+                all_parts = list(
+                    proposal.participants.select_related(
+                        "student", "exchange_request", "current_occupancy__bed__room__floor__block__hostel"
+                    )
+                )
+                UserModel = get_user_model()
+                locked_users_map = {
+                    u.id: u
+                    for u in UserModel.objects.select_for_update()
+                    .filter(id__in=[p.student_id for p in all_parts])
+                    .order_by("id")
+                }
+                for p in all_parts:
+                    if p.student_id == student.id or all(
+                        other.student_id == student.id or other.response_status == ProposalParticipant.ResponseStatus.ACCEPTED
+                        for other in all_parts
+                    ):
+                        elig_report = check_student_exchange_eligibility(
+                            student=locked_users_map[p.student_id],
+                            occupancy=p.current_occupancy,
+                            status_adapter=status_adapter,
+                            today=now.date(),
+                        )
+                        if not elig_report.is_eligible:
+                            raise _ProposalIneligibilityAbort(
+                                f"Participant {p.student.full_name} is no longer eligible: {'; '.join(elig_report.reasons)}"
+                            )
+
+                participant.response_status = ProposalParticipant.ResponseStatus.ACCEPTED
+                participant.is_active_reservation = True
+                participant.responded_at = now
+                participant.save(update_fields=["response_status", "is_active_reservation", "responded_at", "updated_at"])
+
+                AuditLog.objects.create(
+                    acting_user=student,
+                    institution=proposal.institution,
+                    action="EXCHANGE_PROPOSAL_ACCEPTED",
+                    target_type="ExchangeProposal",
+                    target_id=str(proposal.id),
+                    change_summary=f"Participant accepted proposal {proposal.id}.",
+                    ip_address=ip_address,
+                )
+
+                # Check if all participants accepted
+                all_parts = list(proposal.participants.select_related("student", "exchange_request"))
+                for p in all_parts:
+                    if p.student_id == student.id:
+                        message = "Your acceptance has been recorded. Waiting for all participants to respond."
+                    else:
+                        message = (
+                            f"{student.full_name} accepted the room exchange proposal. "
+                            "Waiting for all participants to respond."
+                        )
+                    dispatch_proposal_notification(
+                        recipient=p.student,
+                        notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+                        message=message,
+                        proposal=proposal,
+                        exchange_request=p.exchange_request,
+                        now=now,
+                    )
+
+                all_accepted = all(
+                    p.response_status == ProposalParticipant.ResponseStatus.ACCEPTED
+                    for p in all_parts
+                )
+
+                if all_accepted:
+                    # Unanimous acceptance advances to PENDING_APPROVAL
+                    proposal.status = ExchangeProposal.Status.PENDING_APPROVAL
+                    proposal.accepted_at = now
+                    proposal.save(update_fields=["status", "accepted_at", "updated_at"])
+
+                    AuditLog.objects.create(
+                        acting_user=student,
+                        institution=proposal.institution,
+                        action="EXCHANGE_PROPOSAL_AWAITING_APPROVAL",
+                        target_type="ExchangeProposal",
+                        target_id=str(proposal.id),
+                        change_summary=(
+                            f"All {proposal.cycle_length} participants accepted proposal {proposal.id}. "
+                            f"Proposal advanced to pending authority approval."
+                        ),
+                        ip_address=ip_address,
+                    )
+
+                    for p in all_parts:
+                        dispatch_proposal_notification(
+                            recipient=p.student,
+                            notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+                            message="All participants have accepted the exchange proposal. It has now been submitted for authority approval.",
+                            proposal=proposal,
+                            exchange_request=p.exchange_request,
+                            now=now,
+                        )
+                    _notify_proposal_approval_authorities(proposal=proposal, now=now)
+
+                return participant, proposal
+    except _ProposalIneligibilityAbort as abort_exc:
+        cancel_proposal_for_ineligibility(
+            proposal_id=proposal_id,
+            reason_message=abort_exc.reason_message,
+            actor=student,
+            now=now,
+            ip_address=ip_address,
+        )
+        raise ValidationError(abort_exc.reason_message)
 
 
 def expire_single_proposal(proposal, *, now=None) -> bool:
@@ -1479,6 +1648,41 @@ def decide_exchange_proposal(
     if not (actor.is_warden_role or actor.is_chief_warden_role):
         raise PermissionDenied("You do not have exchange approval authority.")
 
+    try:
+        return _decide_exchange_proposal_atomic(
+            proposal_id=proposal_id,
+            actor=actor,
+            decision=decision,
+            remarks=remarks,
+            now=now,
+            ip_address=ip_address,
+            status_adapter=status_adapter,
+            auto_execute=auto_execute,
+        )
+    except _ProposalIneligibilityAbort as abort_exc:
+        cancel_proposal_for_ineligibility(
+            proposal_id=proposal_id,
+            reason_message=abort_exc.reason_message,
+            actor=actor,
+            now=now,
+            ip_address=ip_address,
+        )
+        raise ValidationError(abort_exc.reason_message)
+
+
+def _decide_exchange_proposal_atomic(
+    *,
+    proposal_id,
+    actor,
+    decision: str,
+    remarks: str,
+    now,
+    ip_address,
+    status_adapter,
+    auto_execute: bool,
+) -> tuple[Approval, ExchangeProposal]:
+    from .matching import room_satisfies_request
+
     with transaction.atomic():
         try:
             proposal = ExchangeProposal.objects.select_for_update().get(id=proposal_id)
@@ -1598,17 +1802,22 @@ def decide_exchange_proposal(
                     )
 
         # 5. Eligibility verification (cooling-off, fees, disciplinary holds)
+        locked_students_map = {u.id: u for u in locked_students}
         for p in participants:
             report = check_student_exchange_eligibility(
-                student=p.student,
+                student=locked_students_map[p.student_id],
                 occupancy=p.current_occupancy,
                 status_adapter=status_adapter,
                 today=now.date(),
             )
             if not report.is_eligible:
-                raise ValidationError(
-                    f"Participant {p.student.full_name} is no longer eligible: {'; '.join(report.reasons)}"
+                reason_msg = (
+                    f"Participant {p.student.full_name} is no longer eligible: "
+                    f"{'; '.join(report.reasons)}"
                 )
+                if decision == "approve":
+                    raise _ProposalIneligibilityAbort(reason_msg)
+                raise ValidationError(reason_msg)
 
         # 6. Workflow reservations still belong to this proposal
         for p in participants:
@@ -1797,6 +2006,36 @@ def execute_exchange_transfer(
         if not (getattr(actor, "is_warden_role", False) or getattr(actor, "is_chief_warden_role", False)):
             raise PermissionDenied("You do not have operational authority to execute transfers.")
 
+    try:
+        return _execute_exchange_transfer_atomic(
+            proposal_id=proposal_id,
+            actor=actor,
+            remarks=remarks,
+            now=now,
+            ip_address=ip_address,
+            status_adapter=status_adapter,
+        )
+    except _ProposalIneligibilityAbort as abort_exc:
+        cancel_proposal_for_ineligibility(
+            proposal_id=proposal_id,
+            reason_message=abort_exc.reason_message,
+            actor=actor,
+            now=now,
+            ip_address=ip_address,
+        )
+        raise ValidationError(abort_exc.reason_message)
+
+
+def _execute_exchange_transfer_atomic(
+    *,
+    proposal_id,
+    actor=None,
+    remarks: str = "",
+    now=None,
+    ip_address: str | None = None,
+    status_adapter: ExternalEligibilityAdapter | None = None,
+) -> list[TransferRecord]:
+    now = now or timezone.now()
     with transaction.atomic():
         try:
             proposal = ExchangeProposal.objects.select_for_update().get(id=proposal_id)
@@ -2004,7 +2243,9 @@ def execute_exchange_transfer(
                 today=now.date(),
             )
             if not report.is_eligible:
-                raise ValidationError(f"Student {student.full_name} is no longer eligible: {'; '.join(report.reasons)}")
+                raise _ProposalIneligibilityAbort(
+                    f"Student {student.full_name} is no longer eligible: {'; '.join(report.reasons)}"
+                )
 
         # 5. Requests validation
         for req in locked_requests.values():

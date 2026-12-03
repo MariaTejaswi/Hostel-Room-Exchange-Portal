@@ -193,13 +193,25 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   });
 
-  // 8. Live Dashboard Statistics Refresh Handler (Fail-safe, no indefinite hang)
+  // 8. Live Dashboard Statistics Refresh Handler (Fail-safe, abort-safe)
   let isRefreshingStats = false;
+  let statsAbortController = null;
   const refreshStatsButtons = document.querySelectorAll("#btn-refresh-dashboard-stats, .btn-refresh-stats");
+
+  window.addEventListener("pagehide", function () {
+    if (statsAbortController) {
+      statsAbortController.abort();
+      statsAbortController = null;
+    }
+  });
 
   async function performStatsRefresh(btn) {
     if (isRefreshingStats) return;
     isRefreshingStats = true;
+    if (statsAbortController) {
+      statsAbortController.abort();
+    }
+    statsAbortController = new AbortController();
 
     const icon = btn.querySelector("svg") || document.getElementById("refresh-stats-icon");
     if (icon) icon.classList.add("animate-spin", "text-[#702C3B]");
@@ -209,6 +221,7 @@ document.addEventListener("DOMContentLoaded", function () {
     try {
       const response = await fetch("/dashboard/api/stats/", {
         method: "GET",
+        signal: statsAbortController.signal,
         headers: {
           "X-Requested-With": "XMLHttpRequest",
           "Accept": "application/json",
@@ -257,7 +270,9 @@ document.addEventListener("DOMContentLoaded", function () {
         });
       }
     } catch (err) {
-      console.warn("Dashboard statistics refresh failed:", err);
+      if (!err || err.name !== "AbortError") {
+        console.warn("Dashboard statistics refresh failed:", err);
+      }
     } finally {
       if (icon) icon.classList.remove("animate-spin", "text-[#702C3B]");
       btn.removeAttribute("aria-busy");

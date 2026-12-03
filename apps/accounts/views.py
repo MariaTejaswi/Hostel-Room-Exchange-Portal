@@ -15,20 +15,29 @@ from django.db.models import Q, Count
 from django.http import HttpResponse, JsonResponse
 from django.utils.http import urlsafe_base64_decode
 
+from datetime import date
 from .forms import (
     LoginForm,
     UserProfileForm,
     StudentCreateForm,
     StudentEditForm,
+    StudentEligibilityUpdateForm,
     StudentStatusToggleForm,
     EligibilityVerificationForm,
     StudentCSVUploadForm,
     PasswordSetupForm,
 )
-from .models import User
-from .permissions import can_manage_student_accounts, can_verify_residential_eligibility
+from .models import StudentEligibilityAuditLog, User
+from .permissions import (
+    can_edit_student_fee_disciplinary,
+    can_manage_student_accounts,
+    can_verify_residential_eligibility,
+    can_view_dean_eligibility_oversight,
+    can_view_student_eligibility_staff,
+)
 from .selectors import (
     get_dashboard_url_for_user,
+    get_dean_eligibility_audit_queryset,
     get_student_directory_queryset,
     get_pending_eligibility_students_queryset,
     get_pending_eligibility_count,
@@ -38,6 +47,7 @@ from .services import (
     ROLE_STUDENT,
     create_student_account,
     update_student_account,
+    update_student_fee_disciplinary_status,
     set_student_account_status,
     initiate_student_password_setup,
     complete_student_password_setup,
@@ -207,9 +217,16 @@ def dashboard_router(request):
 def profile_view(request):
     """View and update profile information."""
     user = request.user
-    # Fetch active occupancy if user is a student
+    # Fetch active occupancy & exchange eligibility if user is a student
     from apps.hostels.selectors import get_student_active_occupancy
+    from apps.exchange.eligibility import check_student_exchange_eligibility
+
     current_occupancy = get_student_active_occupancy(user) if user.is_student_role else None
+    eligibility_report = (
+        check_student_exchange_eligibility(student=user, occupancy=current_occupancy)
+        if user.is_student_role
+        else None
+    )
 
     if request.method == "POST":
         form = UserProfileForm(request.POST, request.FILES, instance=user)
@@ -233,6 +250,7 @@ def profile_view(request):
         {
             "form": form,
             "current_occupancy": current_occupancy,
+            "eligibility_report": eligibility_report,
             "active_tab": "profile",
             "active_nav": "profile",
         },
@@ -576,6 +594,9 @@ def student_create_view(request):
                     claimed_residential_category=form.cleaned_data.get(
                         "claimed_residential_category", User.ClaimedResidentialCategory.UNSPECIFIED
                     ),
+                    outstanding_fee_amount=form.cleaned_data["outstanding_fee_amount"],
+                    disciplinary_hold_active=form.cleaned_data["disciplinary_hold_active"],
+                    disciplinary_hold_reason=form.cleaned_data.get("disciplinary_hold_reason", ""),
                     ip_address=request.META.get("REMOTE_ADDR"),
                 )
                 initiate_student_password_setup(acting_user=request.user, student=student, request=request)
@@ -599,15 +620,91 @@ def student_create_view(request):
 
 @login_required
 def student_detail_view(request, pk):
-    """Comprehensive student account detail view with read-only occupancy and audit history."""
-    if not (can_manage_student_accounts(request.user) or can_verify_residential_eligibility(request.user)):
-        raise PermissionDenied("Access restricted to authorized administrators.")
+    """Comprehensive student account detail view with scoped access to fee/disciplinary eligibility."""
+    if not request.user.institution_id:
+        raise PermissionDenied("Institution scope is required.")
 
-    institution = request.user.institution
-    student = get_object_or_404(User, pk=pk, institution=institution, groups__name=ROLE_STUDENT)
+    student = get_object_or_404(
+        User,
+        pk=pk,
+        institution=request.user.institution,
+        groups__name=ROLE_STUDENT,
+    )
+    allowed, denial_reason = can_view_student_eligibility_staff(request.user, student)
+    if not allowed:
+        raise PermissionDenied(denial_reason)
+
     context = get_student_detail_context(student, request.user)
-    context["active_nav"] = "students_directory" if can_manage_student_accounts(request.user) else "eligibility_verification"
+    if can_manage_student_accounts(request.user):
+        context["active_nav"] = "students_directory"
+    elif can_verify_residential_eligibility(request.user):
+        context["active_nav"] = "eligibility_verification"
+    elif request.user.is_dean_role:
+        context["active_nav"] = "dean_eligibility_oversight"
+    else:
+        context["active_nav"] = "occupancy"
     return render(request, "accounts/students/student_detail.html", context)
+
+
+@login_required
+def student_eligibility_edit_view(request, pk):
+    """
+    Authorized fee & disciplinary hold update screen.
+    Permitted only for the assigned Hostel Warden of an actively allocated student,
+    or the System Administrator while the student remains unallocated.
+    """
+    if not request.user.institution_id:
+        raise PermissionDenied("Institution scope is required.")
+
+    student = get_object_or_404(
+        User,
+        pk=pk,
+        institution=request.user.institution,
+        groups__name=ROLE_STUDENT,
+    )
+    allowed, denial_reason = can_edit_student_fee_disciplinary(request.user, student)
+    if not allowed:
+        raise PermissionDenied(denial_reason)
+
+    if request.method == "POST":
+        form = StudentEligibilityUpdateForm(request.POST, student=student)
+        if form.is_valid():
+            try:
+                updated_student, audits, cancelled_props = update_student_fee_disciplinary_status(
+                    acting_user=request.user,
+                    student=student,
+                    outstanding_fee_amount=form.cleaned_data["outstanding_fee_amount"],
+                    disciplinary_hold_active=form.cleaned_data["disciplinary_hold_active"],
+                    disciplinary_hold_reason=form.cleaned_data.get("disciplinary_hold_reason", ""),
+                    change_reason=form.cleaned_data["change_reason"],
+                    expected_version=form.cleaned_data["expected_version"],
+                    ip_address=request.META.get("REMOTE_ADDR"),
+                )
+                msg = (
+                    f"Updated fee & disciplinary status for {updated_student.full_name} "
+                    f"({len(audits)} audit record{'s' if len(audits) != 1 else ''} saved)."
+                )
+                if cancelled_props:
+                    msg += f" {len(cancelled_props)} blocked active exchange proposal(s) cancelled and reservations released."
+                messages.success(request, msg)
+                next_url = request.POST.get("next") or request.GET.get("next")
+                if next_url and next_url.startswith("/"):
+                    return redirect(next_url)
+                return redirect("accounts:student_detail", pk=student.id)
+            except ValidationError as exc:
+                form.add_error(None, exc)
+            except PermissionDenied as exc:
+                raise exc
+    else:
+        form = StudentEligibilityUpdateForm(student=student)
+
+    context = get_student_detail_context(student, request.user)
+    context.update({
+        "form": form,
+        "next_url": request.GET.get("next", ""),
+        "active_nav": "occupancy" if request.user.is_warden_role else "students_directory",
+    })
+    return render(request, "accounts/students/eligibility_edit.html", context)
 
 
 @login_required
@@ -736,6 +833,9 @@ def student_csv_template_download_view(request):
         "academic_year",
         "phone_number",
         "claimed_residential_category",
+        "outstanding_fee_amount",
+        "disciplinary_hold_active",
+        "disciplinary_hold_reason",
     ])
     writer.writerow([
         "Aarav Sharma",
@@ -746,6 +846,9 @@ def student_csv_template_download_view(request):
         "first_year",
         "+91 9876543210",
         "male",
+        "0.00",
+        "inactive",
+        "",
     ])
     writer.writerow([
         "Priya Patel",
@@ -756,6 +859,9 @@ def student_csv_template_download_view(request):
         "first_year",
         "+91 9876543211",
         "female",
+        "1500.00",
+        "inactive",
+        "",
     ])
     return response
 
@@ -973,3 +1079,110 @@ def eligibility_verify_student_view(request, pk):
         "active_nav": "eligibility_verification",
     }
     return render(request, "accounts/eligibility/verify_student.html", context)
+
+
+# ==============================================================================
+# Dean of Student Welfare: Institution-Wide Read-Only Eligibility Oversight
+# ==============================================================================
+
+@login_required
+@require_http_methods(["GET"])
+def dean_eligibility_audit_list_view(request):
+    """Read-only institution-wide fee & disciplinary eligibility audit screen for Deans."""
+    if not can_view_dean_eligibility_oversight(request.user):
+        raise PermissionDenied("Access restricted to the Dean of Student Welfare.")
+
+    from apps.hostels.models import Hostel
+
+    institution = request.user.institution
+    student_query = request.GET.get("q", "").strip()
+    hostel_filter = request.GET.get("hostel", "").strip()
+    field_changed = request.GET.get("field_changed", "").strip()
+    source_filter = request.GET.get("source", "").strip()
+    batch_id = request.GET.get("batch_id", "").strip()
+    start_date_str = request.GET.get("start_date", "").strip()
+    end_date_str = request.GET.get("end_date", "").strip()
+
+    start_date = None
+    end_date = None
+    filter_error = ""
+    try:
+        if start_date_str:
+            start_date = date.fromisoformat(start_date_str)
+        if end_date_str:
+            end_date = date.fromisoformat(end_date_str)
+        if start_date and end_date and end_date < start_date:
+            filter_error = "End date cannot be earlier than start date."
+            start_date = None
+            end_date = None
+    except ValueError:
+        filter_error = "Invalid date format provided. Use YYYY-MM-DD."
+
+    qs = get_dean_eligibility_audit_queryset(
+        institution=institution,
+        student_query=student_query,
+        hostel_id=hostel_filter or None,
+        start_date=start_date,
+        end_date=end_date,
+        field_changed=field_changed,
+        source=source_filter,
+        batch_id=batch_id,
+    )
+
+    paginator = Paginator(qs, 20)
+    page_obj = paginator.get_page(request.GET.get("page"))
+
+    filter_params = request.GET.copy()
+    filter_params.pop("page", None)
+    filter_query = filter_params.urlencode()
+
+    hostels = Hostel.objects.filter(institution=institution).order_by("name")
+
+    return render(
+        request,
+        "accounts/dean/eligibility_audit_list.html",
+        {
+            "page_obj": page_obj,
+            "hostels": hostels,
+            "student_query": student_query,
+            "hostel_filter": hostel_filter,
+            "field_changed": field_changed,
+            "source_filter": source_filter,
+            "batch_id": batch_id,
+            "start_date_str": start_date_str,
+            "end_date_str": end_date_str,
+            "filter_error": filter_error,
+            "filter_query": filter_query,
+            "field_choices": StudentEligibilityAuditLog.FieldChanged.choices,
+            "source_choices": StudentEligibilityAuditLog.Source.choices,
+            "active_nav": "dean_eligibility_oversight",
+        },
+    )
+
+
+@login_required
+@require_http_methods(["GET"])
+def dean_eligibility_audit_detail_view(request, pk):
+    """Read-only detailed inspection of a single student eligibility audit record for Deans."""
+    if not can_view_dean_eligibility_oversight(request.user):
+        raise PermissionDenied("Access restricted to the Dean of Student Welfare.")
+
+    audit_entry = get_object_or_404(
+        StudentEligibilityAuditLog.objects.select_related(
+            "student",
+            "institution",
+            "hostel",
+            "acting_user",
+        ),
+        pk=pk,
+        institution=request.user.institution,
+    )
+
+    return render(
+        request,
+        "accounts/dean/eligibility_audit_detail.html",
+        {
+            "audit_entry": audit_entry,
+            "active_nav": "dean_eligibility_oversight",
+        },
+    )

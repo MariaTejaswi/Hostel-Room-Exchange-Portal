@@ -1,0 +1,134 @@
+{% extends 'layouts/dashboard_base.html' %}
+{% load static %}
+
+{% block title %}Update Fee &amp; Disciplinary Status — {{ student.full_name }} — RoomLoop{% endblock %}
+{% block breadcrumb_current %}Update Eligibility Status{% endblock %}
+
+{% block breadcrumbs %}
+<a href="{% url 'accounts:student_detail' pk=student.id %}" class="text-[#8A7B72] hover:text-[#702C3B] font-medium transition-colors truncate">{{ student.full_name }}</a>
+<span class="text-[#E8DED4]">/</span>
+<span class="text-[#35251F] font-semibold truncate">Fee &amp; Disciplinary Status</span>
+{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl mx-auto space-y-6">
+    <!-- Header -->
+    <div class="pb-4 border-b border-[#E8DED4] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+            <span class="text-[11px] font-bold uppercase tracking-wider text-[#702C3B] block">Exchange Eligibility Management</span>
+            <h1 class="text-2xl font-bold text-[#35251F] tracking-tight mt-0.5">Update Fee &amp; Disciplinary Status</h1>
+            <p class="mt-1 text-xs sm:text-sm text-[#8A7B72]">
+                Update authoritative outstanding fee dues or disciplinary hold status for <strong>{{ student.full_name }}</strong> ({{ student.registration_number|default:student.email }}).
+            </p>
+        </div>
+        <a href="{% url 'accounts:student_detail' pk=student.id %}" class="btn-secondary btn-sm self-start sm:self-center">
+            &larr; Back to Student
+        </a>
+    </div>
+
+    <!-- Current Allocation Scope Summary -->
+    <div class="p-4 rounded-xl bg-[#FAF4EB] border border-[#E8DED4] text-xs text-[#49372F] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div>
+            <span class="font-bold text-[#35251F] block">Authoritative Hostel Scope</span>
+            {% if current_occupancy %}
+            <span>Allocated to <strong>{{ current_occupancy.bed.room.floor.block.hostel.name }}</strong> (Room {{ current_occupancy.bed.room.room_number }}, {{ current_occupancy.bed.bed_label }})</span>
+            {% else %}
+            <span>Currently <strong>Unallocated</strong> (managed by System Administration until hostel allocation)</span>
+            {% endif %}
+        </div>
+        <span class="px-2.5 py-1 rounded-full bg-white border border-[#E8DED4] text-[11px] font-semibold text-[#702C3B]">
+            Record Version #{{ student.eligibility_version }}
+        </span>
+    </div>
+
+    <!-- Edit Form Card -->
+    <div class="card border border-[#E8DED4] bg-white rounded-2xl overflow-hidden shadow-2xs">
+        <form method="post" class="p-6 space-y-5">
+            {% csrf_token %}
+            {{ form.expected_version }}
+            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+
+            {% if form.non_field_errors %}
+            <div class="p-4 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs space-y-1">
+                {% for err in form.non_field_errors %}
+                <p>{{ err }}</p>
+                {% endfor %}
+            </div>
+            {% endif %}
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                    <label for="{{ form.outstanding_fee_amount.id_for_label }}" class="block text-xs font-semibold text-[#35251F] mb-1">
+                        {{ form.outstanding_fee_amount.label }} <span class="text-red-500">*</span>
+                    </label>
+                    {{ form.outstanding_fee_amount }}
+                    <p class="text-[11px] text-[#8A7B72] mt-1">{{ form.outstanding_fee_amount.help_text }}</p>
+                    {% if form.outstanding_fee_amount.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ form.outstanding_fee_amount.errors.0 }}</p>
+                    {% endif %}
+                </div>
+
+                <div>
+                    <label for="{{ form.disciplinary_hold_status.id_for_label }}" class="block text-xs font-semibold text-[#35251F] mb-1">
+                        {{ form.disciplinary_hold_status.label }} <span class="text-red-500">*</span>
+                    </label>
+                    {{ form.disciplinary_hold_status }}
+                    {% if form.disciplinary_hold_status.errors %}
+                    <p class="text-xs text-red-600 mt-1">{{ form.disciplinary_hold_status.errors.0 }}</p>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div>
+                <label for="{{ form.disciplinary_hold_reason.id_for_label }}" class="block text-xs font-semibold text-[#35251F] mb-1">
+                    {{ form.disciplinary_hold_reason.label }} <span id="edit-hold-reason-req" class="text-red-500 hidden">*</span>
+                </label>
+                {{ form.disciplinary_hold_reason }}
+                <p class="text-[11px] text-[#8A7B72] mt-1">{{ form.disciplinary_hold_reason.help_text }}</p>
+                {% if form.disciplinary_hold_reason.errors %}
+                <p class="text-xs text-red-600 mt-1">{{ form.disciplinary_hold_reason.errors.0 }}</p>
+                {% endif %}
+            </div>
+
+            <div>
+                <label for="{{ form.change_reason.id_for_label }}" class="block text-xs font-semibold text-[#35251F] mb-1">
+                    {{ form.change_reason.label }} <span class="text-red-500">*</span>
+                </label>
+                {{ form.change_reason }}
+                <p class="text-[11px] text-[#8A7B72] mt-1">{{ form.change_reason.help_text }}</p>
+                {% if form.change_reason.errors %}
+                <p class="text-xs text-red-600 mt-1">{{ form.change_reason.errors.0 }}</p>
+                {% endif %}
+            </div>
+
+            <div class="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 text-[11px] text-amber-900">
+                <strong>Notice:</strong> Updates take effect immediately without requiring Dean approval. Every change is logged immutably, notifies the Dean of Student Welfare, and automatically releases active exchange reservations if the student becomes blocked under current policy. Changing the outstanding fee amount records an administrative adjustment, not a payment transaction.
+            </div>
+
+            <div class="pt-4 border-t border-[#E8DED4] flex items-center justify-end gap-3">
+                <a href="{% url 'accounts:student_detail' pk=student.id %}" class="btn-secondary">Cancel</a>
+                <button type="submit" class="btn-primary">
+                    Save Eligibility Status
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+    const holdSelect = document.getElementById("{{ form.disciplinary_hold_status.id_for_label }}");
+    const reasonInput = document.getElementById("{{ form.disciplinary_hold_reason.id_for_label }}");
+    const reqStar = document.getElementById("edit-hold-reason-req");
+    function syncHoldReason() {
+        if (!holdSelect || !reasonInput) return;
+        const isActive = holdSelect.value === "active";
+        reasonInput.required = isActive;
+        if (reqStar) reqStar.classList.toggle("hidden", !isActive);
+    }
+    if (holdSelect) {
+        holdSelect.addEventListener("change", syncHoldReason);
+        syncHoldReason();
+    }
+});
+</script>
+{% endblock %}

@@ -150,6 +150,47 @@
                 </div>
             </div>
 
+            <!-- Explicit Initial Fee & Disciplinary Status -->
+            <div>
+                <h2 class="text-sm font-semibold text-slate-900 uppercase tracking-wider mb-4 pb-2 border-b border-slate-100">
+                    Initial Fee &amp; Disciplinary Eligibility Status
+                </h2>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="{{ form.outstanding_fee_amount.id_for_label }}" class="block text-xs font-semibold text-slate-700 mb-1">
+                            {{ form.outstanding_fee_amount.label }} <span class="text-red-500">*</span>
+                        </label>
+                        {{ form.outstanding_fee_amount }}
+                        <p class="text-[11px] text-slate-500 mt-1">{{ form.outstanding_fee_amount.help_text }}</p>
+                        {% if form.outstanding_fee_amount.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ form.outstanding_fee_amount.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+
+                    <div>
+                        <label for="{{ form.disciplinary_hold_status.id_for_label }}" class="block text-xs font-semibold text-slate-700 mb-1">
+                            {{ form.disciplinary_hold_status.label }} <span class="text-red-500">*</span>
+                        </label>
+                        {{ form.disciplinary_hold_status }}
+                        <p class="text-[11px] text-slate-500 mt-1">{{ form.disciplinary_hold_status.help_text }}</p>
+                        {% if form.disciplinary_hold_status.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ form.disciplinary_hold_status.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+
+                    <div class="sm:col-span-2">
+                        <label for="{{ form.disciplinary_hold_reason.id_for_label }}" class="block text-xs font-semibold text-slate-700 mb-1">
+                            {{ form.disciplinary_hold_reason.label }} <span id="create-hold-reason-req" class="text-red-500 hidden">*</span>
+                        </label>
+                        {{ form.disciplinary_hold_reason }}
+                        <p class="text-[11px] text-slate-500 mt-1">{{ form.disciplinary_hold_reason.help_text }}</p>
+                        {% if form.disciplinary_hold_reason.errors %}
+                        <p class="text-xs text-red-600 mt-1">{{ form.disciplinary_hold_reason.errors.0 }}</p>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
             <!-- Footer Action Buttons -->
             <div class="pt-6 border-t border-slate-100 flex items-center justify-end gap-3">
                 <a href="{% url 'accounts:student_list' %}" class="btn-secondary">Cancel</a>
@@ -160,4 +201,21 @@
         </form>
     </div>
 </div>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+    const holdSelect = document.getElementById("{{ form.disciplinary_hold_status.id_for_label }}");
+    const reasonInput = document.getElementById("{{ form.disciplinary_hold_reason.id_for_label }}");
+    const reqStar = document.getElementById("create-hold-reason-req");
+    function syncHoldReason() {
+        if (!holdSelect || !reasonInput) return;
+        const isActive = holdSelect.value === "active";
+        reasonInput.required = isActive;
+        if (reqStar) reqStar.classList.toggle("hidden", !isActive);
+    }
+    if (holdSelect) {
+        holdSelect.addEventListener("change", syncHoldReason);
+        syncHoldReason();
+    }
+});
+</script>
 {% endblock %}

@@ -535,6 +535,44 @@ document.addEventListener("DOMContentLoaded", function () {
     const stepPill3 = document.getElementById("step-pill-3");
 
     let currentAbortController = null;
+    let blocksAbortController = null;
+    let floorsAbortController = null;
+    let roomsAbortController = null;
+    let prefBlocksAbortController = null;
+    let prefFloorsAbortController = null;
+
+    const blocksCache = new Map();
+    const floorsCache = new Map();
+    const roomsCache = new Map();
+    const bedsCache = new Map();
+
+    function fetchJsonCached(url, cache, key, getCtrl, setCtrl) {
+        if (cache.has(key)) {
+            return Promise.resolve(cache.get(key));
+        }
+        const prev = getCtrl();
+        if (prev) prev.abort();
+        const ctrl = new AbortController();
+        setCtrl(ctrl);
+        return fetch(url, {
+            signal: ctrl.signal,
+            headers: { "X-Requested-With": "XMLHttpRequest" }
+        })
+        .then(res => {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+        })
+        .then(data => {
+            cache.set(key, data);
+            return data;
+        });
+    }
+
+    window.addEventListener("pagehide", function () {
+        [currentAbortController, blocksAbortController, floorsAbortController, roomsAbortController, prefBlocksAbortController, prefFloorsAbortController]
+            .forEach(c => { if (c) c.abort(); });
+    });
+
     let selectedRoomTile = null;
 
     // Reason character count
@@ -745,20 +783,13 @@ document.addEventListener("DOMContentLoaded", function () {
         panelRoomMeta.textContent = "Fetching bed records...";
         panelBedsContainer.innerHTML = '<div class="col-span-full py-4 text-center text-xs text-slate-500">Loading beds...</div>';
 
-        // Abort previous in-flight request
-        if (currentAbortController) {
-            currentAbortController.abort();
-        }
-        currentAbortController = new AbortController();
-
-        fetch("/exchange/api/rooms/" + encodeURIComponent(roomId) + "/beds/", {
-            signal: currentAbortController.signal,
-            headers: { "X-Requested-With": "XMLHttpRequest" }
-        })
-        .then(res => {
-            if (!res.ok) throw new Error("Could not load beds");
-            return res.json();
-        })
+        fetchJsonCached(
+            "/exchange/api/rooms/" + encodeURIComponent(roomId) + "/beds/",
+            bedsCache,
+            String(roomId),
+            () => currentAbortController,
+            c => { currentAbortController = c; }
+        )
         .then(data => {
             panelRoomNum.textContent = data.room.room_number;
             panelRoomTitle.textContent = "Room " + data.room.room_number + " · " + data.room.room_type_display;
@@ -774,7 +805,7 @@ document.addEventListener("DOMContentLoaded", function () {
             }
         })
         .catch(err => {
-            if (err.name !== "AbortError") {
+            if (!err || err.name !== "AbortError") {
                 panelBedsContainer.innerHTML = '<div class="col-span-full py-4 text-center text-xs text-red-600">Failed to load bed details. <button type="button" class="underline ml-1" onclick="openRoomPanel(selectedRoomTile)">Retry</button></div>';
             }
         });
@@ -879,21 +910,29 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     function loadFloorRooms(floorId) {
+        if (!floorId) return;
         roomCountBadge.textContent = "Loading...";
-        roomTilesGrid.innerHTML = '<div class="col-span-full py-8 text-center text-xs text-slate-500">Loading rooms on this floor...</div>';
+        if (!roomsCache.has(String(floorId))) {
+            roomTilesGrid.innerHTML = '<div class="col-span-full py-8 text-center text-xs text-slate-500">Loading rooms on this floor...</div>';
+        }
         closePanel();
 
-        fetch("/exchange/api/floors/" + encodeURIComponent(floorId) + "/rooms/", {
-            headers: { "X-Requested-With": "XMLHttpRequest" }
-        })
-        .then(res => res.json())
+        fetchJsonCached(
+            "/exchange/api/floors/" + encodeURIComponent(floorId) + "/rooms/",
+            roomsCache,
+            String(floorId),
+            () => roomsAbortController,
+            c => { roomsAbortController = c; }
+        )
         .then(data => {
             roomCountBadge.textContent = data.rooms.length + " Room" + (data.rooms.length === 1 ? "" : "s");
             renderRoomTiles(data.rooms);
             updateStickyLocation();
         })
-        .catch(() => {
-            roomTilesGrid.innerHTML = '<div class="col-span-full py-6 text-center text-xs text-red-600">Failed to load rooms. Please try again.</div>';
+        .catch(err => {
+            if (!err || err.name !== "AbortError") {
+                roomTilesGrid.innerHTML = '<div class="col-span-full py-6 text-center text-xs text-red-600">Failed to load rooms. Please try again.</div>';
+            }
         });
     }
 
@@ -956,13 +995,17 @@ document.addEventListener("DOMContentLoaded", function () {
     blockSelect.addEventListener("change", function () {
         const blockId = this.value;
         clearBedSelection();
+        if (!blockId) return;
         floorSelect.innerHTML = '<option value="">Loading floors...</option>';
         floorSelect.disabled = true;
 
-        fetch("/exchange/api/blocks/" + encodeURIComponent(blockId) + "/floors/", {
-            headers: { "X-Requested-With": "XMLHttpRequest" }
-        })
-        .then(res => res.json())
+        fetchJsonCached(
+            "/exchange/api/blocks/" + encodeURIComponent(blockId) + "/floors/",
+            floorsCache,
+            String(blockId),
+            () => floorsAbortController,
+            c => { floorsAbortController = c; }
+        )
         .then(data => {
             floorSelect.innerHTML = "";
             if (data.floors.length === 0) {
@@ -979,6 +1022,12 @@ document.addEventListener("DOMContentLoaded", function () {
             floorSelect.disabled = false;
             // Auto-select first floor and load rooms
             loadFloorRooms(data.floors[0].id);
+        })
+        .catch(err => {
+            if (!err || err.name !== "AbortError") {
+                floorSelect.innerHTML = '<option value="">Failed to load floors</option>';
+                floorSelect.disabled = false;
+            }
         });
     });
 
@@ -986,15 +1035,19 @@ document.addEventListener("DOMContentLoaded", function () {
     hostelSelect.addEventListener("change", function () {
         const hostelId = this.value;
         clearBedSelection();
+        if (!hostelId) return;
         blockSelect.innerHTML = '<option value="">Loading blocks...</option>';
         blockSelect.disabled = true;
         floorSelect.innerHTML = '<option value="">Select block first</option>';
         floorSelect.disabled = true;
 
-        fetch("/exchange/api/hostels/" + encodeURIComponent(hostelId) + "/blocks/", {
-            headers: { "X-Requested-With": "XMLHttpRequest" }
-        })
-        .then(res => res.json())
+        fetchJsonCached(
+            "/exchange/api/hostels/" + encodeURIComponent(hostelId) + "/blocks/",
+            blocksCache,
+            String(hostelId),
+            () => blocksAbortController,
+            c => { blocksAbortController = c; }
+        )
         .then(data => {
             blockSelect.innerHTML = "";
             if (data.blocks.length === 0) {
@@ -1010,8 +1063,78 @@ document.addEventListener("DOMContentLoaded", function () {
             blockSelect.disabled = false;
             // Trigger block change for first block
             blockSelect.dispatchEvent(new Event("change"));
+        })
+        .catch(err => {
+            if (!err || err.name !== "AbortError") {
+                blockSelect.innerHTML = '<option value="">Failed to load blocks</option>';
+                blockSelect.disabled = false;
+            }
         });
     });
+
+    // Cascading selects for General Preferences Mode (using shared cached API)
+    const prefHostelSelect = document.getElementById("{{ form.preferred_hostel.id_for_label }}");
+    const prefBlockSelect = document.getElementById("{{ form.preferred_block.id_for_label }}");
+    const prefFloorSelect = document.getElementById("{{ form.preferred_floor.id_for_label }}");
+
+    if (prefHostelSelect && prefBlockSelect && prefFloorSelect) {
+        prefHostelSelect.addEventListener("change", function () {
+            const hostelId = this.value;
+            prefBlockSelect.innerHTML = '<option value="">---------</option>';
+            prefFloorSelect.innerHTML = '<option value="">---------</option>';
+            if (!hostelId) return;
+
+            fetchJsonCached(
+                "/exchange/api/hostels/" + encodeURIComponent(hostelId) + "/blocks/",
+                blocksCache,
+                String(hostelId),
+                () => prefBlocksAbortController,
+                c => { prefBlocksAbortController = c; }
+            )
+            .then(data => {
+                prefBlockSelect.innerHTML = '<option value="">---------</option>';
+                data.blocks.forEach(b => {
+                    const opt = document.createElement("option");
+                    opt.value = b.id;
+                    opt.textContent = b.name;
+                    prefBlockSelect.appendChild(opt);
+                });
+            })
+            .catch(err => {
+                if (!err || err.name !== "AbortError") {
+                    prefBlockSelect.innerHTML = '<option value="">---------</option>';
+                }
+            });
+        });
+
+        prefBlockSelect.addEventListener("change", function () {
+            const blockId = this.value;
+            prefFloorSelect.innerHTML = '<option value="">---------</option>';
+            if (!blockId) return;
+
+            fetchJsonCached(
+                "/exchange/api/blocks/" + encodeURIComponent(blockId) + "/floors/",
+                floorsCache,
+                String(blockId),
+                () => prefFloorsAbortController,
+                c => { prefFloorsAbortController = c; }
+            )
+            .then(data => {
+                prefFloorSelect.innerHTML = '<option value="">---------</option>';
+                data.floors.forEach(f => {
+                    const opt = document.createElement("option");
+                    opt.value = f.id;
+                    opt.textContent = f.floor_label;
+                    prefFloorSelect.appendChild(opt);
+                });
+            })
+            .catch(err => {
+                if (!err || err.name !== "AbortError") {
+                    prefFloorSelect.innerHTML = '<option value="">---------</option>';
+                }
+            });
+        });
+    }
 
     // Form submission validation & double-submission prevention
     let isSubmitting = false;

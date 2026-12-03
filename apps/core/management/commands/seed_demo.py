@@ -1,6 +1,8 @@
 import os
+from decimal import Decimal
 from django.core.management.base import BaseCommand
 from django.db import transaction
+from django.utils import timezone
 from django.conf import settings
 from apps.core.models import Institution, AuditLog
 from apps.accounts.models import User
@@ -247,6 +249,9 @@ class Command(BaseCommand):
                     password=default_pwd,
                     registration_number=reg_no,
                     residential_eligibility=elig,
+                    outstanding_fee_amount=Decimal("0.00"),
+                    disciplinary_hold_active=False,
+                    disciplinary_hold_reason="",
                 )
                 bed = room.beds.filter(bed_label=bed_label).first()
                 if bed and not StudentOccupancy.objects.filter(student=student, status="active").exists():
@@ -259,7 +264,7 @@ class Command(BaseCommand):
                             created_by=assigned_warden,
                         )
 
-            # Create unallocated students for live assignment testing
+            # Create unallocated students for live assignment and eligibility testing
             self._get_or_create_user(
                 email="rohit.sharma@student.roomloop.edu",
                 full_name="Rohit Sharma",
@@ -268,6 +273,9 @@ class Command(BaseCommand):
                 password=default_pwd,
                 registration_number="2024-NR-099",
                 residential_eligibility=User.ResidentialEligibility.MALE,
+                outstanding_fee_amount=Decimal("0.00"),
+                disciplinary_hold_active=False,
+                disciplinary_hold_reason="",
             )
             self._get_or_create_user(
                 email="sneha.patel@student.roomloop.edu",
@@ -277,6 +285,9 @@ class Command(BaseCommand):
                 password=default_pwd,
                 registration_number="2024-SR-099",
                 residential_eligibility=User.ResidentialEligibility.FEMALE,
+                outstanding_fee_amount=Decimal("1250.00"),
+                disciplinary_hold_active=False,
+                disciplinary_hold_reason="",
             )
             self._get_or_create_user(
                 email="tarun.verma@student.roomloop.edu",
@@ -286,6 +297,9 @@ class Command(BaseCommand):
                 password=default_pwd,
                 registration_number="2024-UNV-001",
                 residential_eligibility=User.ResidentialEligibility.UNVERIFIED,
+                outstanding_fee_amount=Decimal("0.00"),
+                disciplinary_hold_active=False,
+                disciplinary_hold_reason="",
             )
 
             self.stdout.write("✓ Seeded active student occupants and unallocated testing students.")
@@ -310,7 +324,21 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS("✓ Demo data successfully seeded for RoomLoop Phase 1!"))
 
-    def _get_or_create_user(self, email, full_name, role_name, institution, password, registration_number=None, residential_eligibility=User.ResidentialEligibility.UNVERIFIED, is_staff=False, is_superuser=False):
+    def _get_or_create_user(
+        self,
+        email,
+        full_name,
+        role_name,
+        institution,
+        password,
+        registration_number=None,
+        residential_eligibility=User.ResidentialEligibility.UNVERIFIED,
+        is_staff=False,
+        is_superuser=False,
+        outstanding_fee_amount=None,
+        disciplinary_hold_active=None,
+        disciplinary_hold_reason="",
+    ):
         user = User.objects.filter(email=email.strip().lower()).first()
         if not user:
             user = create_user_with_role(
@@ -323,12 +351,48 @@ class Command(BaseCommand):
                 residential_eligibility=residential_eligibility,
                 is_staff=is_staff,
             )
+            update_fields = []
             if is_superuser:
                 user.is_superuser = True
-                user.save(update_fields=["is_superuser"])
-        elif user.residential_eligibility != residential_eligibility and residential_eligibility != User.ResidentialEligibility.UNVERIFIED:
-            user.residential_eligibility = residential_eligibility
-            user.save(update_fields=["residential_eligibility"])
+                update_fields.append("is_superuser")
+            if role_name == ROLE_STUDENT:
+                now = timezone.now()
+                user.outstanding_fee_amount = (
+                    outstanding_fee_amount if outstanding_fee_amount is not None else Decimal("0.00")
+                )
+                user.disciplinary_hold_active = (
+                    disciplinary_hold_active if disciplinary_hold_active is not None else False
+                )
+                user.disciplinary_hold_reason = disciplinary_hold_reason
+                user.eligibility_status_updated_at = now
+                user.eligibility_version = 1
+                update_fields.extend([
+                    "outstanding_fee_amount",
+                    "disciplinary_hold_active",
+                    "disciplinary_hold_reason",
+                    "eligibility_status_updated_at",
+                    "eligibility_version",
+                ])
+            if update_fields:
+                user.save(update_fields=update_fields)
+        else:
+            update_fields = []
+            if user.residential_eligibility != residential_eligibility and residential_eligibility != User.ResidentialEligibility.UNVERIFIED:
+                user.residential_eligibility = residential_eligibility
+                update_fields.append("residential_eligibility")
+            if role_name == ROLE_STUDENT:
+                if user.outstanding_fee_amount is None and outstanding_fee_amount is not None:
+                    user.outstanding_fee_amount = outstanding_fee_amount
+                    update_fields.append("outstanding_fee_amount")
+                if user.disciplinary_hold_active is None and disciplinary_hold_active is not None:
+                    user.disciplinary_hold_active = disciplinary_hold_active
+                    user.disciplinary_hold_reason = disciplinary_hold_reason
+                    update_fields.extend(["disciplinary_hold_active", "disciplinary_hold_reason"])
+                if update_fields and not user.eligibility_status_updated_at:
+                    user.eligibility_status_updated_at = timezone.now()
+                    update_fields.append("eligibility_status_updated_at")
+            if update_fields:
+                user.save(update_fields=update_fields)
         return user
 
     def _get_or_create_room(self, floor, room_number, room_type):

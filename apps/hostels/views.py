@@ -791,10 +791,29 @@ def occupancy_detail_view(request, pk):
         if not WardenAssignment.objects.filter(warden=user, hostel=occupancy.bed.room.floor.block.hostel).exists():
             raise PermissionDenied("You are not assigned to manage this hostel.")
 
+    from apps.accounts.permissions import (
+        can_edit_student_fee_disciplinary,
+        can_view_student_eligibility_staff,
+    )
+    from apps.exchange.eligibility import check_student_exchange_eligibility
+
+    can_edit_eligibility, _ = can_edit_student_fee_disciplinary(user, occupancy.student)
+    can_view_student_staff, _ = can_view_student_eligibility_staff(user, occupancy.student)
+    eligibility_report = check_student_exchange_eligibility(
+        student=occupancy.student,
+        occupancy=occupancy,
+    )
+
     return render(
         request,
         "hostels/occupancy_detail.html",
-        {"occupancy": occupancy, "active_nav": "occupancy"},
+        {
+            "occupancy": occupancy,
+            "can_edit_eligibility": can_edit_eligibility,
+            "can_view_student_staff": can_view_student_staff,
+            "eligibility_report": eligibility_report,
+            "active_nav": "occupancy",
+        },
     )
 
 

@@ -1,6 +1,10 @@
+from datetime import datetime, time, timedelta
+from uuid import UUID
 from django.urls import reverse
 from django.db.models import Q
-from .models import User, EligibilityVerificationRecord
+from django.utils import timezone
+from .models import StudentEligibilityAuditLog, User, EligibilityVerificationRecord
+from .permissions import can_edit_student_fee_disciplinary
 from .services import (
     ROLE_STUDENT,
     ROLE_WARDEN,
@@ -184,16 +188,36 @@ def get_student_detail_context(student: User, actor: User) -> dict:
         .order_by("-timestamp")[:25]
     )
 
-    # Exchange requests (if exchange app is active)
+    # Exchange requests & eligibility summary
     try:
         from apps.exchange.models import ExchangeRequest
+        from apps.exchange.eligibility import check_student_exchange_eligibility
+
         exchange_requests = (
             ExchangeRequest.objects.filter(student=student)
-            .select_related("source_bed__room__floor__block__hostel")
+            .select_related("current_occupancy__bed__room__floor__block__hostel", "preferred_bed")
             .order_by("-submitted_at")[:10]
+        )
+        exchange_eligibility_report = check_student_exchange_eligibility(
+            student=student,
+            occupancy=current_occupancy,
         )
     except Exception:
         exchange_requests = []
+        exchange_eligibility_report = None
+
+    can_edit_eligibility, eligibility_edit_denial_reason = can_edit_student_fee_disciplinary(
+        actor, student
+    )
+
+    eligibility_audit_logs = (
+        StudentEligibilityAuditLog.objects.filter(
+            institution=student.institution,
+            student=student,
+        )
+        .select_related("acting_user", "hostel")
+        .order_by("-timestamp")[:25]
+    )
 
     return {
         "student": student,
@@ -203,4 +227,71 @@ def get_student_detail_context(student: User, actor: User) -> dict:
         "audit_logs": audit_logs,
         "exchange_requests": exchange_requests,
         "has_active_occupancy": current_occupancy is not None,
+        "exchange_eligibility_report": exchange_eligibility_report,
+        "can_edit_eligibility": can_edit_eligibility,
+        "eligibility_edit_denial_reason": eligibility_edit_denial_reason,
+        "eligibility_audit_logs": eligibility_audit_logs,
     }
+
+
+def get_dean_eligibility_audit_queryset(
+    *,
+    institution,
+    student_query: str = "",
+    hostel_id: str | int | None = None,
+    start_date=None,
+    end_date=None,
+    field_changed: str = "",
+    source: str = "",
+    batch_id: str = "",
+):
+    """
+    Build institution-wide, filterable queryset of StudentEligibilityAuditLog entries
+    for the Dean read-only oversight screen.
+    """
+    if not institution:
+        return StudentEligibilityAuditLog.objects.none()
+
+    qs = (
+        StudentEligibilityAuditLog.objects.filter(institution=institution)
+        .select_related("student", "hostel", "acting_user")
+        .order_by("-timestamp")
+    )
+
+    if student_query:
+        q_str = student_query.strip()
+        qs = qs.filter(
+            Q(student__full_name__icontains=q_str)
+            | Q(student__registration_number__icontains=q_str)
+            | Q(student__email__icontains=q_str)
+        )
+
+    if hostel_id:
+        try:
+            qs = qs.filter(hostel_id=int(hostel_id))
+        except (TypeError, ValueError):
+            qs = qs.none()
+
+    tz = timezone.get_current_timezone()
+    if start_date:
+        start_at = timezone.make_aware(datetime.combine(start_date, time.min), tz)
+        qs = qs.filter(timestamp__gte=start_at)
+    if end_date:
+        end_at = timezone.make_aware(
+            datetime.combine(end_date + timedelta(days=1), time.min), tz
+        )
+        qs = qs.filter(timestamp__lt=end_at)
+
+    if field_changed and field_changed in StudentEligibilityAuditLog.FieldChanged.values:
+        qs = qs.filter(field_changed=field_changed)
+
+    if source and source in StudentEligibilityAuditLog.Source.values:
+        qs = qs.filter(source=source)
+
+    if batch_id:
+        try:
+            qs = qs.filter(batch_id=UUID(str(batch_id)))
+        except (ValueError, TypeError):
+            qs = qs.none()
+
+    return qs

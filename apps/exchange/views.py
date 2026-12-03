@@ -133,7 +133,9 @@ def _bed_browser_context(request, student, form, instance=None):
             .first()
         )
 
-    hostels = list(get_eligible_hostels_for_exchange(student))
+    hostels = getattr(form, "eligible_hostels_cache", None)
+    if hostels is None:
+        hostels = list(get_eligible_hostels_for_exchange(student))
     selected_hostel_id = (
         request.GET.get("hostel_id")
         or (selected_bed.room.floor.block.hostel_id if selected_bed else None)

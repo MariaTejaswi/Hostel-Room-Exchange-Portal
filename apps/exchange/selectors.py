@@ -155,8 +155,26 @@ def get_floor_room_summaries_for_exchange(student, floor_id: int | str, current_
             floor__block__hostel__status=Hostel.Status.ACTIVE,
             floor__block__hostel__resident_category=student.residential_eligibility,
         )
+        .only(
+            "id",
+            "floor_id",
+            "room_number",
+            "room_type",
+            "occupancy_category",
+            "operational_status",
+            "is_active",
+        )
         .prefetch_related(
-            "beds",
+            Prefetch(
+                "beds",
+                queryset=Bed.objects.only(
+                    "id",
+                    "room_id",
+                    "bed_label",
+                    "is_active",
+                    "operational_status",
+                ),
+            ),
             active_occ_prefetch,
         )
         .order_by("room_number")
@@ -242,8 +260,33 @@ def get_room_bed_details_for_exchange(student, room_id: int | str, current_bed_i
             floor__block__hostel__resident_category=student.residential_eligibility,
         )
         .select_related("floor__block__hostel")
+        .only(
+            "id",
+            "floor_id",
+            "room_number",
+            "room_type",
+            "occupancy_category",
+            "operational_status",
+            "is_active",
+            "floor__id",
+            "floor__floor_number",
+            "floor__floor_label",
+            "floor__block__id",
+            "floor__block__name",
+            "floor__block__hostel__id",
+            "floor__block__hostel__name",
+        )
         .prefetch_related(
-            Prefetch("beds", queryset=Bed.objects.order_by("bed_label")),
+            Prefetch(
+                "beds",
+                queryset=Bed.objects.only(
+                    "id",
+                    "room_id",
+                    "bed_label",
+                    "is_active",
+                    "operational_status",
+                ).order_by("bed_label"),
+            ),
             active_occ_prefetch,
         )
         .first()
@@ -325,15 +368,18 @@ def get_room_bed_details_for_exchange(student, room_id: int | str, current_bed_i
 
 def get_student_proposals(student) -> QuerySet:
     """Return all exchange proposals where the student is a participant, ordered newest first."""
+    participants_prefetch = Prefetch(
+        "participants",
+        queryset=ProposalParticipant.objects.select_related(
+            "student",
+            "current_occupancy__bed__room__floor__block__hostel",
+            "proposed_bed__room__floor__block__hostel",
+        ).order_by("sequence_order"),
+    )
     return (
         ExchangeProposal.objects.filter(participants__student=student)
         .select_related("institution")
-        .prefetch_related(
-            "participants__student",
-            "participants__current_occupancy__bed__room__floor__block__hostel",
-            "participants__proposed_bed__room__floor__block__hostel",
-            "participants__exchange_request",
-        )
+        .prefetch_related(participants_prefetch)
         .distinct()
         .order_by("-created_at")
     )
@@ -341,15 +387,19 @@ def get_student_proposals(student) -> QuerySet:
 
 def get_student_proposal(student, proposal_id) -> ExchangeProposal | None:
     """Return one exchange proposal only when the student is an authorized participant."""
+    participants_prefetch = Prefetch(
+        "participants",
+        queryset=ProposalParticipant.objects.select_related(
+            "student",
+            "current_occupancy__bed__room__floor__block__hostel",
+            "proposed_bed__room__floor__block__hostel",
+            "exchange_request",
+        ).order_by("sequence_order"),
+    )
     return (
         ExchangeProposal.objects.filter(participants__student=student, id=proposal_id)
         .select_related("institution")
-        .prefetch_related(
-            "participants__student",
-            "participants__current_occupancy__bed__room__floor__block__hostel",
-            "participants__proposed_bed__room__floor__block__hostel",
-            "participants__exchange_request",
-        )
+        .prefetch_related(participants_prefetch)
         .first()
     )
 
