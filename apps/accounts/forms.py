@@ -389,6 +389,11 @@ class StudentCSVUploadForm(forms.Form):
 
     csv_file = forms.FileField(
         label="Select CSV Roster File",
+        allow_empty_file=True,
+        error_messages={
+            "required": "No file selected. Please choose a .csv file to upload.",
+            "empty": "Uploaded file is empty.",
+        },
         widget=forms.FileInput(attrs={"class": "form-file-input", "accept": ".csv,text/csv"}),
         help_text="Upload a UTF-8 encoded .csv file (maximum 500 rows, 2MB limit).",
     )
@@ -396,11 +401,14 @@ class StudentCSVUploadForm(forms.Form):
     def clean_csv_file(self):
         file = self.cleaned_data.get("csv_file")
         if not file:
-            raise forms.ValidationError("Please select a file to upload.")
+            raise forms.ValidationError("No file selected. Please choose a .csv file to upload.")
 
-        name = file.name.lower()
+        name = (file.name or "").lower()
         if not name.endswith(".csv"):
-            raise forms.ValidationError("Only .csv files are supported. Please upload a valid CSV file.")
+            raise forms.ValidationError("Unsupported file format. Only .csv files are supported.")
+
+        if getattr(file, "size", None) == 0:
+            raise forms.ValidationError("Uploaded file is empty.")
 
         if file.size > 2 * 1024 * 1024:
             raise forms.ValidationError("File size exceeds the 2MB limit.")

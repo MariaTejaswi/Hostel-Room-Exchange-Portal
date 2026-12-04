@@ -814,18 +814,54 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
     if not institution:
         raise ValidationError("Actor must be associated with an institution.")
 
+    if file_obj is None:
+        raise ValidationError("No file selected.")
+
+    if hasattr(file_obj, "seek"):
+        try:
+            file_obj.seek(0)
+        except (OSError, io.UnsupportedOperation):
+            pass
+
     content = file_obj.read()
     if isinstance(content, bytes):
+        if not content or not content.strip():
+            raise ValidationError("Uploaded file is empty.")
+        if b"\x00" in content:
+            raise ValidationError("Unsupported file format. Please upload a valid UTF-8 CSV file.")
         try:
             content = content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            content = content.decode("latin-1")
+        except UnicodeDecodeError as exc:
+            logger.warning("Rejected non-UTF-8 CSV upload by user_id=%s: %s", acting_user.pk, exc)
+            raise ValidationError(
+                "Unsupported file encoding. Please upload a valid UTF-8 encoded CSV file."
+            ) from exc
+    elif isinstance(content, str):
+        content = content.lstrip("\ufeff")
+        if not content or not content.strip():
+            raise ValidationError("Uploaded file is empty.")
+    else:
+        raise ValidationError("Unsupported file format.")
 
-    reader = csv.DictReader(io.StringIO(content))
-    if not reader.fieldnames:
+    rows_iter = enumerate(csv.reader(io.StringIO(content, newline="")), start=1)
+    header_row = None
+    for _, raw_cells in rows_iter:
+        if any(cell.strip() for cell in raw_cells):
+            header_row = raw_cells
+            break
+
+    if header_row is None:
+        raise ValidationError("Uploaded file is empty.")
+
+    header_index_map: dict[str, int] = {}
+    for idx, raw_header in enumerate(header_row):
+        clean_header = (raw_header or "").replace("\ufeff", "").strip().lower()
+        if clean_header and clean_header not in header_index_map:
+            header_index_map[clean_header] = idx
+
+    if not header_index_map:
         raise ValidationError("The uploaded CSV file is empty or missing headers.")
 
-    normalized_fieldnames = {f.strip().lower(): f for f in reader.fieldnames if f}
     required_fields = [
         "full_name",
         "registration_number",
@@ -833,12 +869,14 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         "outstanding_fee_amount",
         "disciplinary_hold_active",
     ]
-    for req in required_fields:
-        if req not in normalized_fieldnames:
-            raise ValidationError(
-                f"Missing required CSV column: '{req}'. Required headers: "
-                "full_name, registration_number, email, outstanding_fee_amount, disciplinary_hold_active"
-            )
+    missing_headers = [req for req in required_fields if req not in header_index_map]
+    if missing_headers:
+        missing_str = ", ".join(missing_headers)
+        raise ValidationError(
+            f"Missing required headers: {missing_str}. "
+            "(Missing required CSV column(s). Required headers: "
+            "full_name, registration_number, email, outstanding_fee_amount, disciplinary_hold_active)"
+        )
 
     valid_rows = []
     duplicate_rows = []
@@ -847,23 +885,40 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
     seen_emails_in_file = set()
     seen_regs_in_file = set()
 
-    # Pre-fetch existing emails and reg numbers in institution
-    existing_emails = set(User.objects.values_list("email", flat=True))
-    existing_regs = set(
-        User.objects.filter(institution=institution)
-        .exclude(registration_number__isnull=True)
-        .exclude(registration_number="")
-        .values_list("registration_number", flat=True)
-    )
+    # Pre-fetch existing emails and reg numbers in institution (case-normalized)
+    existing_emails = {
+        e.strip().lower()
+        for e in User.objects.values_list("email", flat=True)
+        if e
+    }
+    existing_regs = {
+        r.strip().upper()
+        for r in (
+            User.objects.filter(institution=institution)
+            .exclude(registration_number__isnull=True)
+            .exclude(registration_number="")
+            .values_list("registration_number", flat=True)
+        )
+        if r
+    }
 
-    row_index = 1
-    for raw_row in reader:
-        row_index += 1
-        if row_index > 502:  # Header + 500 rows limit
-            break
+    data_row_count = 0
+    for row_index, raw_cells in rows_iter:
+        # Ignore blank or whitespace-only rows cleanly
+        if not any(cell.strip() for cell in raw_cells):
+            continue
 
-        # Map case-insensitive keys
-        row = {k.strip().lower(): (v.strip() if v else "") for k, v in raw_row.items() if k}
+        data_row_count += 1
+        if data_row_count > 500:
+            raise ValidationError(
+                "CSV import is limited to a maximum of 500 student records per upload."
+            )
+
+        # Map case-insensitive normalized keys by header column index
+        row = {
+            col_name: (raw_cells[idx].strip() if idx < len(raw_cells) else "")
+            for col_name, idx in header_index_map.items()
+        }
 
         full_name = row.get("full_name", "").strip()
         reg_no = row.get("registration_number", "").strip().upper()
@@ -872,21 +927,26 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         program = row.get("program", "").strip()
         year = _normalize_academic_year(row.get("academic_year", ""))
         phone = row.get("phone_number", "").strip()
-        claimed = row.get("claimed_residential_category", "").strip().lower()
+        raw_claimed = row.get("claimed_residential_category", "").strip().lower()
         raw_fee = row.get("outstanding_fee_amount", "").strip()
         raw_hold = row.get("disciplinary_hold_active", "").strip()
         raw_hold_reason = row.get("disciplinary_hold_reason", "").strip()
 
+        claimed_invalid = False
         # Map claimed category aliases
-        if claimed in ("male", "boy", "boys", "boys' hostel", "boys hostel"):
+        if raw_claimed in ("male", "boy", "boys", "boys' hostel", "boys hostel"):
             claimed = User.ClaimedResidentialCategory.MALE
-        elif claimed in ("female", "girl", "girls", "girls' hostel", "girls hostel"):
+        elif raw_claimed in ("female", "girl", "girls", "girls' hostel", "girls hostel"):
             claimed = User.ClaimedResidentialCategory.FEMALE
+        elif raw_claimed in ("", "unspecified"):
+            claimed = User.ClaimedResidentialCategory.UNSPECIFIED
         else:
             claimed = User.ClaimedResidentialCategory.UNSPECIFIED
+            claimed_invalid = True
 
         parsed_data = {
             "row_index": row_index,
+            "row_number": row_index,
             "full_name": full_name,
             "registration_number": reg_no,
             "email": email,
@@ -900,21 +960,27 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
             "disciplinary_hold_reason": raw_hold_reason,
         }
 
-        # Validate required fields
+        # Validate required and conditional fields
         errors = []
         if len(full_name) < 2:
-            errors.append("Full name must be at least 2 characters long.")
+            errors.append(f"Full name must be at least 2 characters long at row {row_index}.")
 
         if not email:
-            errors.append("Email address is required.")
+            errors.append(f"Email address is required at row {row_index}.")
         else:
             try:
                 validate_email(email)
             except ValidationError:
-                errors.append(f"Invalid email address '{email}'.")
+                errors.append(f"Invalid email address '{email}' at row {row_index}.")
 
         if not reg_no:
-            errors.append("Registration number is required.")
+            errors.append(f"Registration number is required at row {row_index}.")
+
+        if claimed_invalid:
+            errors.append(
+                f"Invalid claimed residential category '{row.get('claimed_residential_category', '')}' at row {row_index}. "
+                "Expected 'male', 'female', or 'unspecified'."
+            )
 
         parsed_fee = None
         parsed_hold = None
@@ -922,16 +988,30 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
             parsed_fee = _parse_fee_amount(raw_fee)
             parsed_data["outstanding_fee_amount"] = f"{parsed_fee:.2f}"
         except ValidationError as exc:
-            errors.extend(exc.messages)
+            if not raw_fee:
+                errors.append(f"Missing fee amount at row {row_index}. Enter 0.00 for no dues.")
+            else:
+                errors.append(
+                    f"Invalid fee amount at row {row_index}: {'; '.join(exc.messages)}"
+                )
 
         try:
             parsed_hold = _parse_disciplinary_hold(raw_hold)
             parsed_data["disciplinary_hold_active"] = parsed_hold
-        except ValidationError as exc:
-            errors.extend(exc.messages)
+        except ValidationError:
+            if not raw_hold:
+                errors.append(
+                    f"Missing disciplinary status at row {row_index}. Expected 'active' or 'inactive'."
+                )
+            else:
+                errors.append(
+                    f"Invalid disciplinary status at row {row_index} ('{raw_hold}'). Expected 'active' or 'inactive'."
+                )
 
         if parsed_hold is True and not raw_hold_reason:
-            errors.append("Disciplinary reason/reference is required when disciplinary_hold_active is Active.")
+            errors.append(
+                f"Missing disciplinary hold reason at row {row_index} (required when disciplinary_hold_active is Active)."
+            )
         elif parsed_hold is False:
             parsed_data["disciplinary_hold_reason"] = ""
 
@@ -945,10 +1025,10 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         dup_reasons = []
         if email in seen_emails_in_file:
             is_dup_in_file = True
-            dup_reasons.append(f"Duplicate email '{email}' appears multiple times in this file.")
+            dup_reasons.append(f"Duplicate email address '{email}' in this CSV file at row {row_index}.")
         if reg_no in seen_regs_in_file:
             is_dup_in_file = True
-            dup_reasons.append(f"Duplicate registration number '{reg_no}' appears multiple times in this file.")
+            dup_reasons.append(f"Duplicate registration number '{reg_no}' in this CSV file at row {row_index}.")
 
         if is_dup_in_file:
             parsed_data["reason"] = "; ".join(dup_reasons)
@@ -963,10 +1043,10 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         db_dup_reasons = []
         if email in existing_emails:
             is_dup_db = True
-            db_dup_reasons.append(f"Account with email '{email}' already exists in database.")
+            db_dup_reasons.append(f"Duplicate email address: account '{email}' already exists in database.")
         if reg_no in existing_regs:
             is_dup_db = True
-            db_dup_reasons.append(f"Registration number '{reg_no}' already exists in your institution.")
+            db_dup_reasons.append(f"Duplicate registration number: '{reg_no}' already exists in your institution.")
 
         if is_dup_db:
             parsed_data["reason"] = "; ".join(db_dup_reasons)
@@ -976,6 +1056,9 @@ def validate_csv_student_import(acting_user: User, file_obj) -> dict:
         valid_rows.append(parsed_data)
 
     total_count = len(valid_rows) + len(duplicate_rows) + len(error_rows)
+    if total_count == 0:
+        raise ValidationError("The uploaded CSV file contains no student records.")
+
     return {
         "total_rows": total_count,
         "valid_count": len(valid_rows),
@@ -1028,9 +1111,19 @@ def process_csv_student_import(
                     ip_address=ip_address,
                 )
             created_count += 1
-        except Exception as e:
-            msg = f"Row {row.get('row_index', '?')} ({row.get('email', '?')}): {e}"
+        except ValidationError as e:
+            msg = f"Row {row.get('row_number', row.get('row_index', '?'))} ({row.get('email', '?')}): {'; '.join(e.messages)}"
             errors.append(msg)
+        except Exception:
+            row_num = row.get("row_number", row.get("row_index", "?"))
+            logger.exception(
+                "Unexpected error provisioning student CSV row %s for batch=%s",
+                row_num,
+                batch_id,
+            )
+            errors.append(
+                f"Row {row_num} ({row.get('email', '?')}): Could not provision student account due to a conflicting or invalid record."
+            )
 
     AuditLog.objects.create(
         acting_user=acting_user,

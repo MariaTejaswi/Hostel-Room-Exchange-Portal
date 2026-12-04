@@ -1,4 +1,5 @@
 import csv
+import logging
 import os
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import login, logout, update_session_auth_hash
@@ -57,6 +58,8 @@ from .services import (
     update_user_profile,
 )
 from apps.core.models import AuditLog
+
+logger = logging.getLogger(__name__)
 
 
 def _build_demo_accounts_context():
@@ -892,15 +895,18 @@ def student_csv_import_view(request):
             request.session.pop("csv_import_valid_rows", None)
             request.session.pop("csv_import_preview_summary", None)
 
-            messages.success(
-                request,
-                f"CSV Import Completed: {created_count} student accounts created successfully with default password 'RoomLoop2026!'."
-            )
+            if created_count > 0:
+                messages.success(
+                    request,
+                    f"CSV Import Completed: {created_count} student account(s) created successfully with default password 'RoomLoop2026!'."
+                )
             if error_list:
                 messages.warning(
                     request,
-                    f"{len(error_list)} rows were skipped due to conflicts or errors."
+                    f"{len(error_list)} row(s) were skipped due to conflicts or errors."
                 )
+            elif created_count == 0:
+                messages.warning(request, "No new student accounts were created.")
             return redirect("accounts:student_list")
 
         elif "cancel_import" in request.POST:
@@ -910,20 +916,19 @@ def student_csv_import_view(request):
             return redirect("accounts:student_import")
 
         else:
-            # File Upload & Validation Preview
+            # File Upload & Validation Preview — clear any stale preview from previous attempts
+            request.session.pop("csv_import_valid_rows", None)
+            request.session.pop("csv_import_preview_summary", None)
+
             form = StudentCSVUploadForm(request.POST, request.FILES)
             if form.is_valid():
-                file = form.cleaned_data["csv_file"]
+                uploaded_file = form.cleaned_data["csv_file"]
                 try:
-                    file_content = file.read().decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    form.add_error("csv_file", "The uploaded file is not valid UTF-8 text.")
-                    return render(request, "accounts/students/student_import.html", {"form": form, "active_nav": "students_import"})
-
-                try:
+                    if hasattr(uploaded_file, "seek"):
+                        uploaded_file.seek(0)
                     validation_summary = validate_csv_student_import(
                         acting_user=request.user,
-                        file_obj=file,
+                        file_obj=uploaded_file,
                     )
                     preview_data = validation_summary
                     request.session["csv_import_valid_rows"] = validation_summary["valid_rows"]
@@ -934,7 +939,17 @@ def student_csv_import_view(request):
                         "error_count": validation_summary["error_count"],
                     }
                 except ValidationError as e:
-                    form.add_error("csv_file", e)
+                    for err_msg in e.messages:
+                        form.add_error("csv_file", err_msg)
+                except Exception:
+                    logger.exception(
+                        "Unexpected error parsing uploaded CSV file for user_id=%s",
+                        request.user.pk,
+                    )
+                    form.add_error(
+                        "csv_file",
+                        "An unexpected error occurred while reading the uploaded CSV file. Please verify the file format and try again.",
+                    )
 
     return render(
         request,

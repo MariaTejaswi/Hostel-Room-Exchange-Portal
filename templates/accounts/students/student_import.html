@@ -42,17 +42,24 @@
             </div>
         </div>
 
-        <form method="post" enctype="multipart/form-data" class="space-y-4">
+        <form id="csv-import-upload-form" method="post" enctype="multipart/form-data" class="space-y-4">
             {% csrf_token %}
 
             <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">
+                <label for="{{ form.csv_file.id_for_label }}" class="block text-xs font-semibold text-slate-700 mb-1">
                     {{ form.csv_file.label }} <span class="text-red-500">*</span>
                 </label>
                 {{ form.csv_file }}
                 <p class="text-[11px] text-slate-500 mt-1">{{ form.csv_file.help_text }}</p>
-                {% if form.csv_file.errors %}
-                <p class="text-xs text-red-600 mt-1">{{ form.csv_file.errors.0 }}</p>
+                {% if form.csv_file.errors or form.non_field_errors %}
+                <div id="csv-upload-errors" role="alert" class="mt-2 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 space-y-1">
+                    {% for error in form.non_field_errors %}
+                    <p>{{ error }}</p>
+                    {% endfor %}
+                    {% for error in form.csv_file.errors %}
+                    <p>{{ error }}</p>
+                    {% endfor %}
+                </div>
                 {% endif %}
             </div>
 
@@ -63,6 +70,17 @@
                 </button>
             </div>
         </form>
+        <script>
+            document.addEventListener("DOMContentLoaded", function () {
+                const fileInput = document.getElementById("{{ form.csv_file.id_for_label }}");
+                const errorBox = document.getElementById("csv-upload-errors");
+                if (fileInput && errorBox) {
+                    fileInput.addEventListener("change", function () {
+                        errorBox.classList.add("hidden");
+                    });
+                }
+            });
+        </script>
     </div>
 
     {% else %}
@@ -181,7 +199,7 @@
                     <tbody class="divide-y divide-slate-100">
                         {% for dup in preview_data.duplicate_rows %}
                         <tr class="hover:bg-slate-50/60">
-                            <td class="px-4 py-2 font-mono text-slate-400">#{{ dup.row_number }}</td>
+                            <td class="px-4 py-2 font-mono text-slate-400">#{{ dup.row_number|default:dup.row_index }}</td>
                             <td class="px-4 py-2 font-mono">{{ dup.registration_number }}</td>
                             <td class="px-4 py-2">{{ dup.email }}</td>
                             <td class="px-4 py-2 text-amber-700 font-medium">{{ dup.reason }}</td>
@@ -212,7 +230,7 @@
                     <tbody class="divide-y divide-slate-100">
                         {% for err in preview_data.error_rows %}
                         <tr class="hover:bg-slate-50/60">
-                            <td class="px-4 py-2 font-mono text-slate-400">#{{ err.row_number }}</td>
+                            <td class="px-4 py-2 font-mono text-slate-400">#{{ err.row_number|default:err.row_index }}</td>
                             <td class="px-4 py-2 text-red-700">
                                 <ul class="list-disc list-inside space-y-0.5">
                                     {% for message in err.errors %}
