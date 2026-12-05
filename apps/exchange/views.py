@@ -40,6 +40,7 @@ from .models import (
     ProposalParticipant,
     TransferRecord,
 )
+from .notifications import resolve_notification_target_url
 from .selectors import (
     can_user_decide_proposal,
     can_user_decide_vacant_transfer,
@@ -300,39 +301,146 @@ def exchange_request_list_view(request):
 @login_required
 def exchange_notifications_view(request):
     """View notifications for the authenticated user across any profile or role."""
-    notifications_qs = (
-        Notification.objects.filter(
-            recipient=request.user,
-        )
+    filter_mode = (request.GET.get("filter") or "").strip().lower()
+    category_filter = (request.GET.get("category") or "").strip().lower()
+
+    base_qs = (
+        Notification.objects.filter(recipient=request.user)
         .select_related("exchange_request", "proposal")
         .order_by("-created_at")
     )
+    if filter_mode == "unread":
+        base_qs = base_qs.filter(read_at__isnull=True)
+    if category_filter and category_filter in Notification.Category.values:
+        base_qs = base_qs.filter(category=category_filter)
+
+    notifications = list(base_qs)
+    for notif in notifications:
+        notif.resolved_target_url = resolve_notification_target_url(notif, request.user)
+
     return render(
         request,
         "exchange/notifications.html",
         {
-            "notifications": notifications_qs,
+            "notifications": notifications,
+            "active_filter": filter_mode,
+            "active_category": category_filter,
+            "notification_categories": Notification.Category.choices,
             "active_nav": "notifications",
         },
     )
+
+
+def _serialize_notification(notif: Notification, user) -> dict:
+    return {
+        "id": str(notif.id),
+        "title": notif.display_title,
+        "message": notif.message,
+        "notification_type": notif.notification_type,
+        "notification_type_display": notif.get_notification_type_display(),
+        "category": notif.category or "general",
+        "is_read": notif.read_at is not None,
+        "read_at": notif.read_at.isoformat() if notif.read_at else None,
+        "created_at": notif.created_at.isoformat(),
+        "created_at_display": timezone.localtime(notif.created_at).strftime("%b %d, %H:%M"),
+        "target_url": resolve_notification_target_url(notif, user),
+        "open_url": reverse("exchange:notification_open", kwargs={"pk": notif.id}),
+        "related_object_type": notif.related_object_type or "",
+        "related_object_id": notif.related_object_id or "",
+    }
+
+
+@login_required
+@require_GET
+def api_notifications_list_view(request):
+    """Fetch recent notifications and accurate unread count for the authenticated user."""
+    try:
+        limit = int(request.GET.get("limit", 10))
+    except (TypeError, ValueError):
+        limit = 10
+    limit = min(max(limit, 1), 50)
+
+    unread_only = (request.GET.get("unread_only") or "").strip().lower() in ("1", "true", "yes")
+    qs = (
+        Notification.objects.filter(recipient=request.user)
+        .select_related("exchange_request", "proposal")
+        .order_by("-created_at")
+    )
+    if unread_only:
+        qs = qs.filter(read_at__isnull=True)
+
+    items = list(qs[:limit])
+    unread_count = Notification.objects.filter(
+        recipient=request.user,
+        read_at__isnull=True,
+    ).count()
+
+    return JsonResponse(
+        {
+            "status": "ok",
+            "unread_count": unread_count,
+            "notifications": [_serialize_notification(n, request.user) for n in items],
+        }
+    )
+
+
+@login_required
+@require_GET
+def api_notifications_unread_count_view(request):
+    """Fetch accurate unread notification count for the authenticated user."""
+    unread_count = Notification.objects.filter(
+        recipient=request.user,
+        read_at__isnull=True,
+    ).count()
+    return JsonResponse({"status": "ok", "unread_count": unread_count})
+
+
+@login_required
+@require_GET
+def notification_open_view(request, pk):
+    """Mark an owned notification as read and safely navigate to its authorized destination."""
+    notif = (
+        Notification.objects.select_related("exchange_request", "proposal")
+        .filter(id=pk)
+        .first()
+    )
+    if notif is None:
+        raise Http404("Notification not found.")
+    if notif.recipient_id != request.user.id:
+        raise PermissionDenied("You cannot access another user's notification.")
+
+    if notif.read_at is None:
+        notif.read_at = timezone.now()
+        notif.save(update_fields=["read_at", "updated_at"])
+
+    dest_url = resolve_notification_target_url(notif, request.user)
+    if not dest_url or not dest_url.startswith("/"):
+        dest_url = reverse("exchange:notifications")
+    return redirect(dest_url)
 
 
 @login_required
 @require_POST
 def mark_notifications_read_view(request):
     """Mark a specific notification or all user notifications as read."""
-    from django.utils import timezone
-    from django.http import JsonResponse
-
-    notif_id = request.POST.get("notification_id")
+    notif_id = (request.POST.get("notification_id") or "").strip()
+    now = timezone.now()
     if notif_id:
-        Notification.objects.filter(id=notif_id, recipient=request.user).update(
-            read_at=timezone.now()
-        )
+        try:
+            notif_uuid = UUID(notif_id)
+        except (TypeError, ValueError):
+            raise Http404("Notification not found.")
+        if Notification.objects.filter(id=notif_uuid).exclude(recipient=request.user).exists():
+            raise PermissionDenied("You cannot modify another user's notification.")
+        Notification.objects.filter(
+            id=notif_uuid,
+            recipient=request.user,
+            read_at__isnull=True,
+        ).update(read_at=now, updated_at=now)
     else:
         Notification.objects.filter(
             recipient=request.user, read_at__isnull=True
-        ).update(read_at=timezone.now())
+        ).update(read_at=now, updated_at=now)
 
     if (
         request.headers.get("x-requested-with") == "XMLHttpRequest"
@@ -344,7 +452,40 @@ def mark_notifications_read_view(request):
         return JsonResponse({"status": "ok", "unread_count": unread_count})
 
     next_url = request.POST.get("next") or request.META.get("HTTP_REFERER")
-    if next_url and next_url.startswith("/"):
+    if next_url and next_url.startswith("/") and not next_url.startswith("//"):
+        return redirect(next_url)
+    return redirect("exchange:notifications")
+
+
+@login_required
+@require_POST
+def dismiss_notifications_view(request):
+    """Delete/dismiss an owned notification or clear already-read notifications."""
+    notif_id = (request.POST.get("notification_id") or "").strip()
+    clear_read = (request.POST.get("clear_read") or "").strip().lower() in ("1", "true", "yes")
+
+    if notif_id:
+        try:
+            notif_uuid = UUID(notif_id)
+        except (TypeError, ValueError):
+            raise Http404("Notification not found.")
+        if Notification.objects.filter(id=notif_uuid).exclude(recipient=request.user).exists():
+            raise PermissionDenied("You cannot dismiss another user's notification.")
+        Notification.objects.filter(id=notif_uuid, recipient=request.user).delete()
+    elif clear_read:
+        Notification.objects.filter(recipient=request.user, read_at__isnull=False).delete()
+
+    if (
+        request.headers.get("x-requested-with") == "XMLHttpRequest"
+        or "application/json" in request.headers.get("Accept", "")
+    ):
+        unread_count = Notification.objects.filter(
+            recipient=request.user, read_at__isnull=True
+        ).count()
+        return JsonResponse({"status": "ok", "unread_count": unread_count})
+
+    next_url = request.POST.get("next") or request.META.get("HTTP_REFERER")
+    if next_url and next_url.startswith("/") and not next_url.startswith("//"):
         return redirect(next_url)
     return redirect("exchange:notifications")
 

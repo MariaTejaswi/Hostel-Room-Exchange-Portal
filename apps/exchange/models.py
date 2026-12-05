@@ -752,9 +752,12 @@ class PolicyRule(TimeStampedModel):
 
 
 class Notification(TimeStampedModel):
-    """Persistent notification associated with an exchange request or proposal."""
+    """Persistent notification associated with an exchange request, proposal, or operational event."""
 
     class NotificationType(models.TextChoices):
+        REQUEST_CREATED = "request_created", "Request Created"
+        REQUEST_UPDATED = "request_updated", "Request Updated"
+        REQUEST_WITHDRAWN = "request_withdrawn", "Request Withdrawn"
         PROPOSAL_CREATED = "proposal_created", "Proposal Created"
         ACCEPTANCE_REQUIRED = "acceptance_required", "Acceptance Required"
         ACCEPTANCE_UPDATED = "acceptance_updated", "Acceptance Updated"
@@ -763,6 +766,18 @@ class Notification(TimeStampedModel):
         PROPOSAL_EXPIRED = "proposal_expired", "Proposal Expired"
         TRANSFER_COMPLETED = "transfer_completed", "Transfer Completed"
         ELIGIBILITY_ALERT = "eligibility_alert", "Eligibility Oversight Alert"
+        INVENTORY_UPDATED = "inventory_updated", "Inventory & Allocation Updated"
+        SYSTEM_ALERT = "system_alert", "System & Operational Alert"
+
+    class Category(models.TextChoices):
+        REQUESTS = "requests", "Requests"
+        PROPOSALS = "proposals", "Proposals"
+        APPROVALS = "approvals", "Approvals"
+        TRANSFERS = "transfers", "Transfers"
+        ELIGIBILITY = "eligibility", "Eligibility"
+        INVENTORY = "inventory", "Inventory"
+        SYSTEM = "system", "System"
+        GENERAL = "general", "General"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     recipient = models.ForeignKey(
@@ -771,8 +786,18 @@ class Notification(TimeStampedModel):
         related_name="exchange_notifications",
     )
     notification_type = models.CharField(max_length=30, choices=NotificationType.choices)
+    category = models.CharField(
+        max_length=40,
+        choices=Category.choices,
+        default=Category.GENERAL,
+        db_index=True,
+    )
+    title = models.CharField(max_length=160, blank=True, default="")
     message = models.TextField()
     target_url = models.CharField(max_length=255, blank=True, default="")
+    related_object_type = models.CharField(max_length=60, blank=True, default="")
+    related_object_id = models.CharField(max_length=64, blank=True, default="")
+    dedup_key = models.CharField(max_length=128, blank=True, default="", db_index=True)
     exchange_request = models.ForeignKey(
         ExchangeRequest,
         on_delete=models.CASCADE,
@@ -797,6 +822,14 @@ class Notification(TimeStampedModel):
             models.Index(fields=["recipient", "read_at"]),
             models.Index(fields=["recipient", "created_at"]),
         ]
+
+    @property
+    def is_read(self) -> bool:
+        return self.read_at is not None
+
+    @property
+    def display_title(self) -> str:
+        return self.title or self.get_notification_type_display()
 
     def __str__(self):
         return f"{self.notification_type} for {self.recipient.email}"

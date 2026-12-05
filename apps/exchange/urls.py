@@ -31,6 +31,26 @@ urlpatterns = [
         views.mark_notifications_read_view,
         name="notifications_mark_read",
     ),
+    path(
+        "exchange/notifications/dismiss/",
+        views.dismiss_notifications_view,
+        name="notifications_dismiss",
+    ),
+    path(
+        "exchange/notifications/<uuid:pk>/open/",
+        views.notification_open_view,
+        name="notification_open",
+    ),
+    path(
+        "exchange/api/notifications/",
+        views.api_notifications_list_view,
+        name="notifications_api",
+    ),
+    path(
+        "exchange/api/notifications/unread-count/",
+        views.api_notifications_unread_count_view,
+        name="notifications_unread_count_api",
+    ),
     # Module M5: Exchange Approval Workflow
     path(
         "exchange/approvals/",

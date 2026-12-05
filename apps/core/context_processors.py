@@ -80,6 +80,7 @@ def navigation_context(request):
         from django.db.models import Count, OuterRef, Subquery, Value
         from django.db.models.functions import Coalesce
         from apps.exchange.models import Notification
+        from apps.exchange.notifications import resolve_notification_target_url
 
         unread_subquery = (
             Notification.objects.filter(
@@ -93,10 +94,27 @@ def navigation_context(request):
         )
         recent = list(
             Notification.objects.filter(recipient=user)
+            .select_related("exchange_request")
             .annotate(total_unread=Coalesce(Subquery(unread_subquery), Value(0)))
-            .only("id", "notification_type", "message", "read_at", "created_at")
+            .only(
+                "id",
+                "notification_type",
+                "title",
+                "category",
+                "message",
+                "target_url",
+                "related_object_type",
+                "related_object_id",
+                "proposal_id",
+                "exchange_request_id",
+                "exchange_request__request_type",
+                "read_at",
+                "created_at",
+            )
             .order_by("-created_at")[:5]
         )
+        for item in recent:
+            item.resolved_target_url = resolve_notification_target_url(item, user)
         context["recent_notifications"] = recent
         context["unread_notifications_count"] = recent[0].total_unread if recent else 0
     except Exception:

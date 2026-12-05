@@ -189,6 +189,14 @@ def create_room(
     return room
 
 
+def _fmt_bed(bed_or_label) -> str:
+    label = getattr(bed_or_label, "bed_label", bed_or_label)
+    label_str = str(label or "").strip()
+    if label_str.lower().startswith("bed "):
+        return label_str
+    return f"Bed {label_str}"
+
+
 @transaction.atomic
 def update_bed_status(
     *,
@@ -223,6 +231,36 @@ def update_bed_status(
         change_summary=f"Changed bed {bed} status from {old_status} to {new_status}",
         ip_address=ip_address,
     )
+    if old_status != new_status:
+        from apps.exchange.models import Notification
+        from apps.exchange.notifications import (
+            dispatch_bulk_notifications,
+            get_hostel_warden_recipients,
+            get_institution_role_recipients,
+        )
+
+        hostel = bed.room.floor.block.hostel
+        exclude_ids = {acting_user.id} if acting_user else set()
+        recipients = get_hostel_warden_recipients(
+            hostel.institution, {hostel.id}, exclude_user_ids=exclude_ids
+        )
+        recipients.extend(
+            get_institution_role_recipients(
+                hostel.institution, ["Hostel Administrator"], exclude_user_ids=exclude_ids
+            )
+        )
+        dispatch_bulk_notifications(
+            recipients=recipients,
+            notification_type=Notification.NotificationType.INVENTORY_UPDATED,
+            title="Bed Availability Updated",
+            message=(
+                f"{_fmt_bed(bed)} in Room {bed.room.room_number} ({hostel.name}) "
+                f"status changed from {old_status} to {new_status}."
+            ),
+            related_object_type="Bed",
+            related_object_id=str(bed.id),
+            dedup_window_seconds=2,
+        )
     return bed
 
 
@@ -326,6 +364,45 @@ def assign_student_to_bed(
         change_summary=f"Assigned student {locked_student.full_name} ({locked_student.registration_number}) to {locked_bed.room.room_number} - {locked_bed.bed_label}",
         ip_address=ip_address,
     )
+    from apps.exchange.models import Notification
+    from apps.exchange.notifications import (
+        dispatch_bulk_notifications,
+        dispatch_notification,
+        get_institution_role_recipients,
+    )
+
+    dispatch_notification(
+        recipient=locked_student,
+        notification_type=Notification.NotificationType.INVENTORY_UPDATED,
+        title="Room & Bed Allocated",
+        message=(
+            f"You have been allocated to {hostel.name}, Room {locked_bed.room.room_number}, "
+            f"{_fmt_bed(locked_bed)}."
+        ),
+        related_object_type="StudentOccupancy",
+        related_object_id=str(occupancy.id),
+        dedup_key=f"occ_assigned_student:{occupancy.id}",
+        dedup_window_seconds=None,
+    )
+    exclude_ids = {locked_student.id}
+    if created_by:
+        exclude_ids.add(created_by.id)
+    admins = get_institution_role_recipients(
+        institution, ["Hostel Administrator"], exclude_user_ids=exclude_ids
+    )
+    dispatch_bulk_notifications(
+        recipients=admins,
+        notification_type=Notification.NotificationType.INVENTORY_UPDATED,
+        title="Vacant Bed Allocation Updated",
+        message=(
+            f"{locked_student.full_name} was allocated to {hostel.name}, "
+            f"Room {locked_bed.room.room_number}, {_fmt_bed(locked_bed)}."
+        ),
+        related_object_type="StudentOccupancy",
+        related_object_id=str(occupancy.id),
+        dedup_key=f"occ_assigned_admin:{occupancy.id}",
+        dedup_window_seconds=None,
+    )
     return occupancy
 
 
@@ -392,6 +469,46 @@ def release_student_occupancy(
         target_id=str(occupancy.id),
         change_summary=f"Released occupancy for {occupancy.student.full_name} from {occupancy.bed}. Reason: {occupancy.release_reason}",
         ip_address=ip_address,
+    )
+    from apps.exchange.models import Notification
+    from apps.exchange.notifications import (
+        dispatch_bulk_notifications,
+        dispatch_notification,
+        get_institution_role_recipients,
+    )
+
+    hostel_obj = occupancy.bed.room.floor.block.hostel
+    dispatch_notification(
+        recipient=occupancy.student,
+        notification_type=Notification.NotificationType.INVENTORY_UPDATED,
+        title="Room Occupancy Released",
+        message=(
+            f"Your allocation at {hostel_obj.name}, Room {occupancy.bed.room.room_number}, "
+            f"{_fmt_bed(occupancy.bed)} has been released."
+        ),
+        related_object_type="StudentOccupancy",
+        related_object_id=str(occupancy.id),
+        dedup_key=f"occ_released_student:{occupancy.id}",
+        dedup_window_seconds=None,
+    )
+    exclude_ids = {occupancy.student_id}
+    if acting_user:
+        exclude_ids.add(acting_user.id)
+    admins = get_institution_role_recipients(
+        occupancy.institution, ["Hostel Administrator"], exclude_user_ids=exclude_ids
+    )
+    dispatch_bulk_notifications(
+        recipients=admins,
+        notification_type=Notification.NotificationType.INVENTORY_UPDATED,
+        title="Bed Occupancy Released",
+        message=(
+            f"{occupancy.student.full_name}'s occupancy in {hostel_obj.name}, "
+            f"Room {occupancy.bed.room.room_number}, {_fmt_bed(occupancy.bed)} was released."
+        ),
+        related_object_type="StudentOccupancy",
+        related_object_id=str(occupancy.id),
+        dedup_key=f"occ_released_admin:{occupancy.id}",
+        dedup_window_seconds=None,
     )
     return occupancy
 

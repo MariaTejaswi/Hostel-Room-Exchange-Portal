@@ -43,11 +43,207 @@ document.addEventListener("DOMContentLoaded", function () {
     sidebarBackdrop.addEventListener("click", closeSidebar);
   }
 
-  // 2. User Profile Dropdown
+  // 2. User Profile & Universal Notifications Dropdown (Live Polling + AJAX Actions)
   const userMenuBtn = document.getElementById("user-menu-button");
   const userMenuDropdown = document.getElementById("user-menu-dropdown");
+  const notifContainer = document.getElementById("notification-bell-container");
   const notifBellBtn = document.getElementById("notification-bell-btn");
   const notifDropdown = document.getElementById("notification-dropdown");
+  const notifBadge = document.getElementById("notification-bell-badge");
+  const notifHeaderCounts = document.getElementById("notification-header-counts");
+  const notifMarkAllForm = document.getElementById("notification-mark-all-form");
+  const notifListContainer = document.getElementById("notification-dropdown-list");
+  const notifLoadingState = document.getElementById("notification-loading-state");
+  const notifErrorState = document.getElementById("notification-error-state");
+
+  function getCsrfToken() {
+    const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    if (match) return decodeURIComponent(match[1]);
+    const input = document.querySelector("input[name='csrfmiddlewaretoken']");
+    return input ? input.value : "";
+  }
+
+  function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text == null ? "" : String(text);
+    return div.innerHTML;
+  }
+
+  function getNotificationIcon(type) {
+    if (type === "transfer_completed") return "✓";
+    if (type === "acceptance_required" || type === "proposal_created") return "⇄";
+    if (type === "approval_updated") return "🛡️";
+    return "🔔";
+  }
+
+  function updateNotificationCountUI(unreadCount) {
+    const count = Math.max(0, Number(unreadCount) || 0);
+    if (notifBellBtn) {
+      notifBellBtn.setAttribute("aria-label", `Notifications (${count} unread)`);
+    }
+    if (notifBadge) {
+      if (count > 0) {
+        notifBadge.textContent = count > 9 ? "9+" : String(count);
+        notifBadge.classList.remove("hidden");
+      } else {
+        notifBadge.textContent = "0";
+        notifBadge.classList.add("hidden");
+      }
+    }
+    const sidebarBadges = document.querySelectorAll("[data-notification-sidebar-badge]");
+    sidebarBadges.forEach((badge) => {
+      if (count > 0) {
+        badge.textContent = count > 99 ? "99+" : String(count);
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "0";
+        badge.classList.add("hidden");
+      }
+    });
+    if (notifHeaderCounts) {
+      let pill = document.getElementById("notification-unread-pill");
+      if (count > 0) {
+        if (!pill) {
+          pill = document.createElement("span");
+          pill.id = "notification-unread-pill";
+          pill.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#702C3B] text-white";
+          notifHeaderCounts.appendChild(pill);
+        }
+        pill.textContent = `${count} new`;
+      } else if (pill) {
+        pill.remove();
+      }
+    }
+    if (notifMarkAllForm) {
+      if (count > 0) notifMarkAllForm.classList.remove("hidden");
+      else notifMarkAllForm.classList.add("hidden");
+    }
+  }
+
+  function renderDropdownNotifications(items) {
+    if (!notifListContainer) return;
+    if (!Array.isArray(items) || items.length === 0) {
+      notifListContainer.innerHTML = `
+        <div class="py-8 px-4 text-center">
+          <svg class="w-8 h-8 text-[#8A7B72]/50 mx-auto mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/>
+          </svg>
+          <p class="text-xs font-semibold text-[#49372F]">No notifications yet</p>
+          <p class="text-[11px] text-[#8A7B72] mt-0.5">You're all caught up with your updates.</p>
+        </div>
+      `;
+      return;
+    }
+
+    notifListContainer.innerHTML = items.slice(0, 5).map((item) => {
+      const unreadDot = item.is_read
+        ? ""
+        : `<span class="w-2 h-2 rounded-full bg-[#702C3B] shrink-0" title="Unread"></span>`;
+      const bgClass = item.is_read ? "" : "bg-[#FAF4EB]/35";
+      const iconBoxClass = item.is_read
+        ? "bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4]"
+        : "bg-[#702C3B] text-white";
+      const href = escapeHtml(item.open_url || item.target_url || "/exchange/notifications/");
+      const openLabel = item.target_url ? ` &bull; <span class="font-bold text-[#702C3B]">Open &rarr;</span>` : "";
+      return `
+        <a href="${href}" data-notif-id="${escapeHtml(item.id)}" class="notification-dropdown-item block p-3.5 hover:bg-[#FAF4EB]/60 transition-colors flex items-start gap-3 ${bgClass} text-left no-underline">
+          <div class="w-8 h-8 rounded-lg ${iconBoxClass} flex items-center justify-center shrink-0 text-xs font-bold mt-0.5">
+            ${getNotificationIcon(item.notification_type)}
+          </div>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[11px] font-bold text-[#35251F] truncate block">${escapeHtml(item.title || item.notification_type_display)}</span>
+              ${unreadDot}
+            </div>
+            <p class="text-xs text-[#49372F] mt-0.5 line-clamp-2 leading-relaxed">${escapeHtml(item.message)}</p>
+            <span class="text-[10px] text-[#8A7B72] mt-1 block">${escapeHtml(item.created_at_display)}${openLabel}</span>
+          </div>
+        </a>
+      `;
+    }).join("");
+  }
+
+  let notifAbortController = null;
+  let isFetchingNotifs = false;
+
+  async function refreshNotifications(showLoader = false) {
+    if (!notifContainer || isFetchingNotifs) return;
+    const apiUrl = notifContainer.getAttribute("data-notifications-api");
+    if (!apiUrl) return;
+
+    isFetchingNotifs = true;
+    if (notifAbortController) notifAbortController.abort();
+    notifAbortController = new AbortController();
+
+    if (showLoader && notifLoadingState) notifLoadingState.classList.remove("hidden");
+    if (notifErrorState) notifErrorState.classList.add("hidden");
+
+    try {
+      const resp = await fetch(`${apiUrl}?limit=5`, {
+        method: "GET",
+        signal: notifAbortController.signal,
+        headers: {
+          "X-Requested-With": "XMLHttpRequest",
+          "Accept": "application/json",
+        },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (data && data.status === "ok") {
+        updateNotificationCountUI(data.unread_count);
+        renderDropdownNotifications(data.notifications);
+      }
+    } catch (err) {
+      if (!err || err.name !== "AbortError") {
+        if (notifErrorState && notifDropdown && !notifDropdown.classList.contains("hidden")) {
+          notifErrorState.classList.remove("hidden");
+        }
+      }
+    } finally {
+      if (notifLoadingState) notifLoadingState.classList.add("hidden");
+      isFetchingNotifs = false;
+    }
+  }
+
+  if (notifMarkAllForm) {
+    notifMarkAllForm.addEventListener("submit", async function (e) {
+      const markReadUrl = notifContainer ? notifContainer.getAttribute("data-mark-read-url") : null;
+      if (!markReadUrl) return;
+      e.preventDefault();
+      try {
+        const resp = await fetch(markReadUrl, {
+          method: "POST",
+          headers: {
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json",
+            "X-CSRFToken": getCsrfToken(),
+          },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          updateNotificationCountUI(data.unread_count || 0);
+          await refreshNotifications(false);
+        }
+      } catch (err) {
+        console.warn("AJAX mark-all-read failed:", err);
+      }
+    });
+  }
+
+  if (notifContainer) {
+    const pollIntervalMs = 25000;
+    const pollTimer = setInterval(function () {
+      if (!document.hidden) refreshNotifications(false);
+    }, pollIntervalMs);
+
+    window.addEventListener("pagehide", function () {
+      clearInterval(pollTimer);
+      if (notifAbortController) {
+        notifAbortController.abort();
+        notifAbortController = null;
+      }
+    });
+  }
 
   if (userMenuBtn && userMenuDropdown) {
     userMenuBtn.addEventListener("click", function (e) {
@@ -65,6 +261,9 @@ document.addEventListener("DOMContentLoaded", function () {
       notifDropdown.classList.toggle("hidden");
       const isExpanded = !notifDropdown.classList.contains("hidden");
       notifBellBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+      if (isExpanded) {
+        refreshNotifications(true);
+      }
     });
   }
 

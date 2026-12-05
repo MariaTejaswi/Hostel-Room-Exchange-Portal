@@ -223,6 +223,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.exchange.tasks.reconcile_all_institutions_matching_task",
         "schedule": 900.0,  # Every 15 minutes
     },
+    "notify-overdue-approvals-every-hour": {
+        "task": "apps.exchange.tasks.notify_overdue_approvals_task",
+        "schedule": 3600.0,  # Every hour
+    },
 }
 
 # Email Backend

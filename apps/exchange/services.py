@@ -37,7 +37,15 @@ from .models import (
     SuppressedCycle,
     TransferRecord,
 )
-from .notifications import dispatch_proposal_notification
+from .notifications import (
+    dispatch_bulk_notifications,
+    dispatch_notification,
+    dispatch_proposal_notification,
+    get_hostel_warden_recipients,
+    get_institution_role_recipients,
+    get_proposal_authority_recipients,
+    get_request_authority_recipients,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +55,14 @@ class _ProposalIneligibilityAbort(Exception):
 
     def __init__(self, reason_message: str):
         self.reason_message = reason_message
+
+
+def _fmt_bed(bed_or_label) -> str:
+    label = getattr(bed_or_label, "bed_label", bed_or_label)
+    label_str = str(label or "").strip()
+    if label_str.lower().startswith("bed "):
+        return label_str
+    return f"Bed {label_str}"
 
 
 def cancel_proposal_for_ineligibility_locked(
@@ -165,40 +181,19 @@ def cancel_proposal_for_ineligibility(
 def _notify_proposal_approval_authorities(*, proposal, now=None):
     """Notify only the users who may decide the proposal under its authority scope."""
     now = now or timezone.now()
-    hostel_ids = set(
-        proposal.participants.values_list(
-            "current_occupancy__bed__room__floor__block__hostel_id",
-            flat=True,
-        )
-    )
-    User = get_user_model()
-    if len(hostel_ids) > 1:
-        recipients = User.objects.filter(
-            institution=proposal.institution,
-            groups__name="Chief Warden",
-            is_active=True,
-        ).distinct()
-        scope_label = "cross-hostel"
-    else:
-        hostel_id = next(iter(hostel_ids), None)
-        warden_ids = WardenAssignment.objects.filter(
-            hostel_id=hostel_id,
-            warden__institution=proposal.institution,
-            warden__groups__name="Warden",
-            warden__is_active=True,
-        ).values_list("warden_id", flat=True)
-        recipients = User.objects.filter(id__in=warden_ids).distinct()
-        scope_label = "same-hostel"
+    recipients, scope_label = get_proposal_authority_recipients(proposal)
 
     for recipient in recipients:
         dispatch_proposal_notification(
             recipient=recipient,
             notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+            title="Exchange Proposal Awaiting Approval",
             message=(
                 f"A {scope_label} {proposal.cycle_length}-student exchange proposal "
                 "is awaiting your approval."
             ),
             proposal=proposal,
+            dedup_key=f"proposal_awaiting_approval:{proposal.id}:{recipient.id}",
             now=now,
         )
 
@@ -421,15 +416,60 @@ def create_exchange_request(
     )
 
     if is_vacant_transfer:
-        Notification.objects.create(
+        dispatch_notification(
             recipient=student,
             notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+            title="Transfer Request Submitted",
             message=(
-                f"Your vacant-bed transfer request for Bed {preferred_bed.bed_label}, Room {preferred_bed.room.room_number} "
+                f"Your vacant-bed transfer request for {_fmt_bed(preferred_bed)}, Room {preferred_bed.room.room_number} "
                 f"({preferred_bed.room.floor.block.hostel.name}) has been submitted for authority approval. "
                 "Note: Your current bed remains allocated until the transfer completes."
             ),
             exchange_request=exchange_request,
+            related_object_type="VacantTransfer",
+            related_object_id=str(exchange_request.id),
+            dedup_key=f"vt_submitted:{exchange_request.id}:{student.id}",
+            now=now,
+        )
+        source_hostel = locked_occupancy.bed.room.floor.block.hostel
+        dest_hostel = preferred_bed.room.floor.block.hostel
+        is_cross_vt = source_hostel.id != dest_hostel.id
+        scope_text = "cross-hostel" if is_cross_vt else "same-hostel"
+        authority_recipients = get_request_authority_recipients(exchange_request)
+        dispatch_bulk_notifications(
+            recipients=authority_recipients,
+            notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+            title="New Vacant-Bed Transfer Awaiting Approval",
+            message=(
+                f"{student.full_name} ({student.registration_number or student.email}) submitted a {scope_text} "
+                f"vacant-bed transfer request from {source_hostel.name} Room {locked_occupancy.bed.room.room_number} "
+                f"{_fmt_bed(locked_occupancy.bed)} to {dest_hostel.name} Room {preferred_bed.room.room_number} "
+                f"{_fmt_bed(preferred_bed)}."
+            ),
+            exchange_request=exchange_request,
+            related_object_type="VacantTransfer",
+            related_object_id=str(exchange_request.id),
+            dedup_key=f"vt_authority:{exchange_request.id}",
+            now=now,
+        )
+        hostel_admins = get_institution_role_recipients(
+            student.institution,
+            ["Hostel Administrator"],
+            exclude_user_ids={student.id} | {u.id for u in authority_recipients},
+        )
+        dispatch_bulk_notifications(
+            recipients=hostel_admins,
+            notification_type=Notification.NotificationType.REQUEST_CREATED,
+            title="Vacant-Bed Transfer Submitted",
+            message=(
+                f"{student.full_name} submitted a vacant-bed transfer request targeting "
+                f"{dest_hostel.name}, Room {preferred_bed.room.room_number}, {_fmt_bed(preferred_bed)}."
+            ),
+            exchange_request=exchange_request,
+            related_object_type="VacantTransfer",
+            related_object_id=str(exchange_request.id),
+            dedup_key=f"vt_admin_created:{exchange_request.id}",
+            now=now,
         )
     elif is_direct_occupied_exchange:
         recipient = target_occupant_occ.student
@@ -498,33 +538,81 @@ def create_exchange_request(
             ip_address=ip_address,
         )
 
-        Notification.objects.bulk_create([
-            Notification(
-                recipient=recipient,
-                notification_type=Notification.NotificationType.ACCEPTANCE_REQUIRED,
-                message=(
-                    f"{student.full_name} has proposed a direct room exchange with you. "
-                    f"Proposed accommodation: {sender_hostel.name}, Room {locked_occupancy.bed.room.room_number}, "
-                    f"Bed {locked_occupancy.bed.bed_label}. Please review and respond before "
-                    f"{proposal.expires_at.strftime('%b %d, %Y %H:%M') if proposal.expires_at else 'deadline'}."
-                ),
-                proposal=proposal,
+        dispatch_notification(
+            recipient=recipient,
+            notification_type=Notification.NotificationType.ACCEPTANCE_REQUIRED,
+            title="Direct Room Swap Invitation Received",
+            message=(
+                f"{student.full_name} has proposed a direct room exchange with you. "
+                f"Proposed accommodation: {sender_hostel.name}, Room {locked_occupancy.bed.room.room_number}, "
+                f"{_fmt_bed(locked_occupancy.bed)}. Please review and respond before "
+                f"{proposal.expires_at.strftime('%b %d, %Y %H:%M') if proposal.expires_at else 'deadline'}."
             ),
-            Notification(
-                recipient=student,
-                notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
-                message=(
-                    f"Your direct room exchange proposal for Bed {preferred_bed.bed_label}, "
-                    f"Room {preferred_bed.room.room_number} ({preferred_bed.room.floor.block.hostel.name}) "
-                    f"has been submitted. Waiting for occupant {recipient.full_name} to respond."
-                ),
-                proposal=proposal,
-                exchange_request=exchange_request,
+            proposal=proposal,
+            dedup_key=f"direct_invite:{proposal.id}:{recipient.id}",
+            now=now,
+        )
+        dispatch_notification(
+            recipient=student,
+            notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+            title="Direct Swap Invitation Sent",
+            message=(
+                f"Your direct room exchange proposal for {_fmt_bed(preferred_bed)}, "
+                f"Room {preferred_bed.room.room_number} ({preferred_bed.room.floor.block.hostel.name}) "
+                f"has been submitted. Waiting for occupant {recipient.full_name} to respond."
             ),
-        ])
+            proposal=proposal,
+            exchange_request=exchange_request,
+            dedup_key=f"direct_sent:{proposal.id}:{student.id}",
+            now=now,
+        )
+        warden_reviewers = get_hostel_warden_recipients(
+            student.institution,
+            {sender_hostel.id},
+            fallback_to_chief_warden=False,
+        )
+        dispatch_bulk_notifications(
+            recipients=warden_reviewers,
+            notification_type=Notification.NotificationType.REQUEST_CREATED,
+            title="New Direct Swap Request Submitted",
+            message=(
+                f"{student.full_name} initiated a direct room swap request from {sender_hostel.name}, "
+                f"Room {locked_occupancy.bed.room.room_number}, {_fmt_bed(locked_occupancy.bed)}."
+            ),
+            exchange_request=exchange_request,
+            dedup_key=f"req_created_staff:{exchange_request.id}",
+            now=now,
+        )
     else:
         exchange_request.matching_status = ExchangeRequest.MatchingStatus.WAITING
         exchange_request.save(update_fields=["matching_status"])
+        source_hostel = locked_occupancy.bed.room.floor.block.hostel
+        dispatch_notification(
+            recipient=student,
+            notification_type=Notification.NotificationType.REQUEST_CREATED,
+            title="Room Exchange Request Submitted",
+            message=(
+                f"Your room exchange request from {source_hostel.name} Room "
+                f"{locked_occupancy.bed.room.room_number} has been created and queued for matching."
+            ),
+            exchange_request=exchange_request,
+            dedup_key=f"req_created_student:{exchange_request.id}",
+            now=now,
+        )
+        staff_recipients = get_request_authority_recipients(exchange_request, include_hostel_admin=True)
+        dispatch_bulk_notifications(
+            recipients=staff_recipients,
+            notification_type=Notification.NotificationType.REQUEST_CREATED,
+            title="New Room Exchange Request",
+            message=(
+                f"{student.full_name} ({student.registration_number or student.email}) submitted a new room "
+                f"exchange request from {source_hostel.name}, Room {locked_occupancy.bed.room.room_number}."
+            ),
+            exchange_request=exchange_request,
+            dedup_key=f"req_created_staff:{exchange_request.id}",
+            exclude_user_ids={student.id},
+            now=now,
+        )
         schedule_institution_matching(
             institution_id=student.institution_id,
             trigger_reason="request_created",
@@ -655,16 +743,33 @@ def activate_direct_occupied_bed_request(
         change_summary=f"Activated direct exchange proposal {proposal.id} from existing open request for {sender.full_name} and {recipient.full_name}",
     )
 
-    Notification.objects.create(
+    dispatch_notification(
         recipient=recipient,
         notification_type=Notification.NotificationType.ACCEPTANCE_REQUIRED,
+        title="Direct Room Swap Invitation Received",
         message=(
             f"{sender.full_name} has proposed a direct room exchange with you. "
             f"Proposed accommodation: {sender_hostel.name}, Room {sender_occ.bed.room.room_number}, "
-            f"Bed {sender_occ.bed.bed_label}. Please review and respond before "
+            f"{_fmt_bed(sender_occ.bed)}. Please review and respond before "
             f"{proposal.expires_at.strftime('%b %d, %Y %H:%M') if proposal.expires_at else 'deadline'}."
         ),
         proposal=proposal,
+        dedup_key=f"direct_invite:{proposal.id}:{recipient.id}",
+        now=now,
+    )
+    dispatch_notification(
+        recipient=sender,
+        notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+        title="Direct Swap Invitation Sent",
+        message=(
+            f"A direct room exchange proposal has been sent to {recipient.full_name} "
+            f"for {target_occ.bed.room.floor.block.hostel.name}, Room {target_occ.bed.room.room_number}, "
+            f"{_fmt_bed(target_occ.bed)}."
+        ),
+        proposal=proposal,
+        exchange_request=exchange_request,
+        dedup_key=f"direct_sent:{proposal.id}:{sender.id}",
+        now=now,
     )
 
     return True, "Direct exchange proposal activated successfully.", proposal
@@ -706,11 +811,15 @@ def update_exchange_request(
                 change_summary=f"Proactive expiry of exchange request for {student.full_name}",
                 ip_address=ip_address,
             )
-            Notification.objects.create(
+            dispatch_notification(
                 recipient=student,
                 notification_type=Notification.NotificationType.REQUEST_EXPIRED,
+                title="Exchange Request Expired",
                 message="Your exchange request has expired and cannot be modified.",
                 exchange_request=locked_request,
+                dedup_key=f"req_expired:{locked_request.id}:{student.id}",
+                dedup_window_seconds=None,
+                now=now,
             )
         raise ValidationError("This exchange request has expired and cannot be modified.")
 
@@ -767,6 +876,32 @@ def update_exchange_request(
             change_summary=f"Updated exchange request for {student.full_name}",
             ip_address=ip_address,
         )
+        dispatch_notification(
+            recipient=student,
+            notification_type=Notification.NotificationType.REQUEST_UPDATED,
+            title="Exchange Request Updated",
+            message="Your room exchange request preferences have been updated and re-queued for matching.",
+            exchange_request=locked_request,
+            dedup_key=f"req_updated_student:{locked_request.id}:{int(now.timestamp())}",
+            dedup_window_seconds=2,
+            now=now,
+        )
+        source_hostel = occupancy.bed.room.floor.block.hostel
+        staff_recipients = get_request_authority_recipients(locked_request, include_hostel_admin=True)
+        dispatch_bulk_notifications(
+            recipients=staff_recipients,
+            notification_type=Notification.NotificationType.REQUEST_UPDATED,
+            title="Room Exchange Request Updated",
+            message=(
+                f"{student.full_name} ({student.registration_number or student.email}) updated their "
+                f"room exchange request in {source_hostel.name}, Room {occupancy.bed.room.room_number}."
+            ),
+            exchange_request=locked_request,
+            exclude_user_ids={student.id},
+            dedup_key=f"req_updated_staff:{locked_request.id}:{int(now.timestamp())}",
+            dedup_window_seconds=2,
+            now=now,
+        )
         if locked_request.request_type == ExchangeRequest.RequestType.EXCHANGE:
             schedule_institution_matching(
                 institution_id=student.institution_id,
@@ -805,11 +940,15 @@ def withdraw_exchange_request(*, exchange_request, student, now=None, ip_address
                 change_summary=f"Proactive expiry of {'vacant-bed transfer' if is_vt else 'exchange'} request for {student.full_name}",
                 ip_address=ip_address,
             )
-            Notification.objects.create(
+            dispatch_notification(
                 recipient=student,
                 notification_type=Notification.NotificationType.REQUEST_EXPIRED,
+                title="Request Expired",
                 message=f"Your {'vacant-bed transfer' if is_vt else 'exchange'} request has expired and cannot be withdrawn.",
                 exchange_request=locked_request,
+                dedup_key=f"req_expired:{locked_request.id}:{student.id}",
+                dedup_window_seconds=None,
+                now=now,
             )
         raise ValidationError(f"This {'vacant-bed transfer' if is_vt else 'exchange'} request has expired and cannot be withdrawn.")
 
@@ -830,6 +969,34 @@ def withdraw_exchange_request(*, exchange_request, student, now=None, ip_address
             target_id=str(locked_request.id),
             change_summary=f"Withdrew {'vacant-bed transfer' if is_vt else 'exchange'} request for {student.full_name}",
             ip_address=ip_address,
+        )
+        req_label = "vacant-bed transfer" if is_vt else "exchange"
+        rel_type = "VacantTransfer" if is_vt else "ExchangeRequest"
+        dispatch_notification(
+            recipient=student,
+            notification_type=Notification.NotificationType.REQUEST_WITHDRAWN,
+            title="Request Withdrawn",
+            message=f"Your {req_label} request has been withdrawn.",
+            exchange_request=locked_request,
+            related_object_type=rel_type,
+            related_object_id=str(locked_request.id),
+            dedup_key=f"req_withdrawn_student:{locked_request.id}",
+            dedup_window_seconds=None,
+            now=now,
+        )
+        reviewers = get_request_authority_recipients(locked_request, include_hostel_admin=is_vt)
+        dispatch_bulk_notifications(
+            recipients=reviewers,
+            notification_type=Notification.NotificationType.REQUEST_WITHDRAWN,
+            title="Request Withdrawn by Student",
+            message=f"{student.full_name} ({student.registration_number or student.email}) withdrew their {req_label} request.",
+            exchange_request=locked_request,
+            related_object_type=rel_type,
+            related_object_id=str(locked_request.id),
+            exclude_user_ids={student.id},
+            dedup_key=f"req_withdrawn_staff:{locked_request.id}",
+            dedup_window_seconds=None,
+            now=now,
         )
         return locked_request
 
@@ -863,11 +1030,15 @@ def expire_exchange_requests(*, institution=None, now=None) -> tuple[int, list[s
             target_id=str(req.id),
             change_summary=f"Automated expiry of exchange request for {req.student.full_name}",
         )
-        Notification.objects.create(
+        dispatch_notification(
             recipient=req.student,
             notification_type=Notification.NotificationType.REQUEST_EXPIRED,
+            title="Exchange Request Expired",
             message=f"Your exchange request has expired as of {now.strftime('%Y-%m-%d')}.",
             exchange_request=req,
+            dedup_key=f"req_expired:{req.id}:{req.student_id}",
+            dedup_window_seconds=None,
+            now=now,
         )
 
     return len(expired_ids), expired_ids
@@ -984,6 +1155,25 @@ def update_institution_exchange_policy(
         change_summary=f"Updated policy {key}: previous={old_value} -> new={cleaned_value['value']}",
         ip_address=ip_address,
     )
+    if str(old_value) != str(cleaned_value["value"]):
+        policy_stakeholders = get_institution_role_recipients(
+            institution,
+            ["Warden", "Chief Warden", "Dean of Student Welfare", "System Administrator"],
+            exclude_user_ids={acting_user.id} if acting_user else None,
+        )
+        dispatch_bulk_notifications(
+            recipients=policy_stakeholders,
+            notification_type=Notification.NotificationType.SYSTEM_ALERT,
+            title="Institutional Exchange Policy Updated",
+            message=(
+                f"Exchange policy '{rule.get_key_display()}' was updated from "
+                f"{old_value if old_value is not None else 'default'} to {cleaned_value['value']} "
+                f"by {acting_user.full_name}."
+            ),
+            related_object_type="PolicyRule",
+            related_object_id=str(rule.id),
+            dedup_window_seconds=2,
+        )
     return rule
 
 
@@ -1418,23 +1608,6 @@ def respond_to_proposal(
 
                 # Check if all participants accepted
                 all_parts = list(proposal.participants.select_related("student", "exchange_request"))
-                for p in all_parts:
-                    if p.student_id == student.id:
-                        message = "Your acceptance has been recorded. Waiting for all participants to respond."
-                    else:
-                        message = (
-                            f"{student.full_name} accepted the room exchange proposal. "
-                            "Waiting for all participants to respond."
-                        )
-                    dispatch_proposal_notification(
-                        recipient=p.student,
-                        notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
-                        message=message,
-                        proposal=proposal,
-                        exchange_request=p.exchange_request,
-                        now=now,
-                    )
-
                 all_accepted = all(
                     p.response_status == ProposalParticipant.ResponseStatus.ACCEPTED
                     for p in all_parts
@@ -1463,12 +1636,33 @@ def respond_to_proposal(
                         dispatch_proposal_notification(
                             recipient=p.student,
                             notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+                            title="Proposal Ready for Authority Approval",
                             message="All participants have accepted the exchange proposal. It has now been submitted for authority approval.",
                             proposal=proposal,
                             exchange_request=p.exchange_request,
+                            dedup_key=f"proposal_awaiting_approval:{proposal.id}:{p.student_id}",
                             now=now,
                         )
                     _notify_proposal_approval_authorities(proposal=proposal, now=now)
+                else:
+                    for p in all_parts:
+                        if p.student_id == student.id:
+                            message = "Your acceptance has been recorded. Waiting for all participants to respond."
+                        else:
+                            message = (
+                                f"{student.full_name} accepted the room exchange proposal. "
+                                "Waiting for all participants to respond."
+                            )
+                        dispatch_proposal_notification(
+                            recipient=p.student,
+                            notification_type=Notification.NotificationType.ACCEPTANCE_UPDATED,
+                            title="Proposal Acceptance Updated",
+                            message=message,
+                            proposal=proposal,
+                            exchange_request=p.exchange_request,
+                            dedup_key=f"proposal_partial_accept:{proposal.id}:{student.id}:{p.student_id}",
+                            now=now,
+                        )
 
                 return participant, proposal
     except _ProposalIneligibilityAbort as abort_exc:
@@ -1956,11 +2150,33 @@ def _decide_exchange_proposal_atomic(
                 dispatch_proposal_notification(
                     recipient=p.student,
                     notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+                    title="Exchange Proposal Rejected",
                     message=f"Your room exchange proposal was rejected by the hostel authority. Reason: {remarks}",
                     proposal=proposal,
                     exchange_request=p.exchange_request,
+                    dedup_key=f"proposal_rejected:{proposal.id}:{p.student_id}",
                     now=now,
                 )
+
+            oversight_recipients = get_institution_role_recipients(
+                proposal.institution,
+                ["Chief Warden", "Dean of Student Welfare", "Hostel Administrator"],
+                exclude_user_ids={actor.id},
+            )
+            dispatch_bulk_notifications(
+                recipients=oversight_recipients,
+                notification_type=Notification.NotificationType.SYSTEM_ALERT,
+                title="Exchange Proposal Rejected by Authority",
+                message=(
+                    f"{proposal.cycle_length}-student exchange proposal #{str(proposal.id)[:8]} was rejected "
+                    f"by {actor.full_name} ({authority_role}). Reason: {remarks}"
+                ),
+                proposal=proposal,
+                related_object_type="ExchangeProposal",
+                related_object_id=str(proposal.id),
+                dedup_key=f"proposal_rejected_oversight:{proposal.id}",
+                now=now,
+            )
 
             return approval, proposal
 
@@ -2349,19 +2565,65 @@ def _execute_exchange_transfer_atomic(
             ip_address=ip_address,
         )
 
-        # Step G: Dispatch TRANSFER_COMPLETED notifications to all participants
+        # Step G: Dispatch TRANSFER_COMPLETED notifications to all participants & relevant operational staff
+        involved_hostel_ids = set()
         for rec in transfer_records:
-            Notification.objects.create(
+            if rec.previous_room_id:
+                involved_hostel_ids.add(rec.previous_room.floor.block.hostel_id)
+            if rec.new_room_id:
+                involved_hostel_ids.add(rec.new_room.floor.block.hostel_id)
+            dispatch_notification(
                 recipient=rec.student,
                 notification_type=Notification.NotificationType.TRANSFER_COMPLETED,
+                title="Room Exchange Transfer Completed",
                 message=(
                     f"Your room exchange proposal #{str(proposal.id)[:8]} has been approved and completed. "
                     f"You have been successfully transferred to {rec.destination_hostel_name}, "
-                    f"Room {rec.destination_room_number}, Bed {rec.destination_bed_label}."
+                    f"Room {rec.destination_room_number}, {_fmt_bed(rec.destination_bed_label)}."
                 ),
                 proposal=proposal,
                 exchange_request=rec.exchange_request,
+                related_object_type="TransferRecord",
+                related_object_id=str(rec.id),
+                dedup_key=f"transfer_done_student:{proposal.id}:{rec.student_id}",
+                dedup_window_seconds=None,
+                now=now,
             )
+
+        staff_transfer_recipients = []
+        staff_transfer_recipients.extend(
+            get_hostel_warden_recipients(
+                proposal.institution,
+                involved_hostel_ids,
+                exclude_user_ids={acting_user.id},
+            )
+        )
+        oversight_roles = ["Hostel Administrator"]
+        if len(involved_hostel_ids) > 1 or k >= 3:
+            oversight_roles.extend(["Chief Warden", "Dean of Student Welfare"])
+        staff_transfer_recipients.extend(
+            get_institution_role_recipients(
+                proposal.institution,
+                oversight_roles,
+                exclude_user_ids={acting_user.id},
+            )
+        )
+        dispatch_bulk_notifications(
+            recipients=staff_transfer_recipients,
+            notification_type=Notification.NotificationType.TRANSFER_COMPLETED,
+            title="Exchange Transfer Completed",
+            message=(
+                f"{k}-student room exchange proposal #{str(proposal.id)[:8]} was approved and executed "
+                f"by {acting_user.full_name} ({approval.authority_role})."
+            ),
+            proposal=proposal,
+            related_object_type="ExchangeProposal",
+            related_object_id=str(proposal.id),
+            exclude_user_ids={acting_user.id} | {rec.student_id for rec in transfer_records},
+            dedup_key=f"transfer_done_staff:{proposal.id}",
+            dedup_window_seconds=None,
+            now=now,
+        )
 
         return transfer_records
 
@@ -2451,6 +2713,18 @@ def approve_and_execute_vacant_transfer(
                 target_id=str(locked_req.id),
                 change_summary=f"Transfer request expired prior to approval for {locked_req.student.full_name}",
                 ip_address=ip_address,
+            )
+            dispatch_notification(
+                recipient=locked_req.student,
+                notification_type=Notification.NotificationType.REQUEST_EXPIRED,
+                title="Transfer Request Expired",
+                message="Your vacant-bed transfer request expired before an approval decision was made.",
+                exchange_request=locked_req,
+                related_object_type="VacantTransfer",
+                related_object_id=str(locked_req.id),
+                dedup_key=f"req_expired:{locked_req.id}:{locked_req.student_id}",
+                dedup_window_seconds=None,
+                now=now,
             )
         raise ValidationError("Transfer request has expired prior to approval decision.")
 
@@ -2651,15 +2925,53 @@ def approve_and_execute_vacant_transfer(
             ip_address=ip_address,
         )
 
-        # G. Student Notification
-        Notification.objects.create(
+        # G. Student & Operational Staff Notifications
+        dispatch_notification(
             recipient=locked_student,
             notification_type=Notification.NotificationType.TRANSFER_COMPLETED,
+            title="Vacant-Bed Transfer Completed",
             message=(
                 f"Your vacant-bed transfer has been approved and executed by {actor.full_name} ({authority_role}). "
-                f"You are now allocated to {dest_hostel.name}, Room {dest_bed.room.room_number}, Bed {dest_bed.bed_label}."
+                f"You are now allocated to {dest_hostel.name}, Room {dest_bed.room.room_number}, {_fmt_bed(dest_bed)}."
             ),
             exchange_request=locked_request,
+            related_object_type="TransferRecord",
+            related_object_id=str(transfer_record.id),
+            dedup_key=f"vt_completed_student:{locked_request.id}",
+            dedup_window_seconds=None,
+            now=now,
+        )
+        staff_vt_recipients = get_hostel_warden_recipients(
+            locked_request.institution,
+            {source_hostel.id, dest_hostel.id},
+            exclude_user_ids={actor.id, locked_student.id},
+        )
+        vt_roles = ["Hostel Administrator"]
+        if is_cross_hostel:
+            vt_roles.extend(["Chief Warden", "Dean of Student Welfare"])
+        staff_vt_recipients.extend(
+            get_institution_role_recipients(
+                locked_request.institution,
+                vt_roles,
+                exclude_user_ids={actor.id, locked_student.id},
+            )
+        )
+        dispatch_bulk_notifications(
+            recipients=staff_vt_recipients,
+            notification_type=Notification.NotificationType.TRANSFER_COMPLETED,
+            title="Vacant-Bed Transfer Executed",
+            message=(
+                f"{locked_student.full_name} transferred from {source_hostel.name} Room {source_bed.room.room_number} "
+                f"{_fmt_bed(source_bed)} to {dest_hostel.name} Room {dest_bed.room.room_number} "
+                f"{_fmt_bed(dest_bed)} (approved by {actor.full_name})."
+            ),
+            exchange_request=locked_request,
+            related_object_type="TransferRecord",
+            related_object_id=str(transfer_record.id),
+            exclude_user_ids={actor.id, locked_student.id},
+            dedup_key=f"vt_completed_staff:{locked_request.id}",
+            dedup_window_seconds=None,
+            now=now,
         )
 
         return approval, transfer_record
@@ -2753,11 +3065,37 @@ def reject_vacant_transfer(
         ip_address=ip_address,
     )
 
-    Notification.objects.create(
+    dispatch_notification(
         recipient=locked_request.student,
         notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+        title="Transfer Request Rejected",
         message=f"Your vacant-bed transfer request was rejected by the hostel authority. Reason: {remarks.strip()}",
         exchange_request=locked_request,
+        related_object_type="VacantTransfer",
+        related_object_id=str(locked_request.id),
+        dedup_key=f"vt_rejected_student:{locked_request.id}",
+        dedup_window_seconds=None,
+        now=now,
+    )
+    vt_oversight = get_institution_role_recipients(
+        locked_request.institution,
+        ["Chief Warden", "Hostel Administrator", "Dean of Student Welfare"],
+        exclude_user_ids={actor.id, locked_request.student_id},
+    )
+    dispatch_bulk_notifications(
+        recipients=vt_oversight,
+        notification_type=Notification.NotificationType.SYSTEM_ALERT,
+        title="Vacant-Bed Transfer Rejected",
+        message=(
+            f"Vacant-bed transfer for {locked_request.student.full_name} was rejected "
+            f"by {actor.full_name} ({authority_role}). Reason: {remarks.strip()}"
+        ),
+        exchange_request=locked_request,
+        related_object_type="VacantTransfer",
+        related_object_id=str(locked_request.id),
+        dedup_key=f"vt_rejected_staff:{locked_request.id}",
+        dedup_window_seconds=None,
+        now=now,
     )
 
     return approval, locked_request
@@ -3221,6 +3559,101 @@ def run_institution_matching(
         raise
 
 
+def notify_pending_and_overdue_approvals(*, institution=None, now=None, overdue_hours: int = 24) -> int:
+    """
+    Send idempotent reminder/escalation notifications for approvals pending longer than `overdue_hours`.
+    Deduplicated once per 24 hours per proposal/transfer + recipient so authorities are never spammed.
+    """
+    now = now or timezone.now()
+    cutoff = now - timedelta(hours=overdue_hours)
+    sent_count = 0
+
+    prop_qs = ExchangeProposal.objects.filter(
+        status=ExchangeProposal.Status.PENDING_APPROVAL,
+    ).filter(
+        Q(accepted_at__lte=cutoff) | Q(accepted_at__isnull=True, updated_at__lte=cutoff)
+    ).select_related("institution")
+    if institution is not None:
+        prop_qs = prop_qs.filter(institution=institution)
+
+    for proposal in prop_qs:
+        authorities, scope_label = get_proposal_authority_recipients(proposal)
+        escalation_recipients = get_institution_role_recipients(
+            proposal.institution,
+            ["Chief Warden", "Dean of Student Welfare"],
+        )
+        dedup_day = now.strftime("%Y-%m-%d")
+        notifs = dispatch_bulk_notifications(
+            recipients=authorities,
+            notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+            title="Pending Approval Reminder",
+            message=(
+                f"Overdue action reminder: {scope_label} exchange proposal #{str(proposal.id)[:8]} "
+                f"has been awaiting your approval for over {overdue_hours} hours."
+            ),
+            proposal=proposal,
+            related_object_type="ExchangeProposal",
+            related_object_id=str(proposal.id),
+            dedup_key=f"overdue_prop:{proposal.id}:{dedup_day}",
+            dedup_window_seconds=86400,
+            now=now,
+        )
+        sent_count += len(notifs)
+
+        esc_notifs = dispatch_bulk_notifications(
+            recipients=escalation_recipients,
+            notification_type=Notification.NotificationType.SYSTEM_ALERT,
+            title="Overdue Proposal Approval Escalation",
+            message=(
+                f"Escalation notice: {scope_label} exchange proposal #{str(proposal.id)[:8]} "
+                f"has remained in Pending Approval for over {overdue_hours} hours."
+            ),
+            proposal=proposal,
+            related_object_type="ExchangeProposal",
+            related_object_id=str(proposal.id),
+            exclude_user_ids={u.id for u in authorities},
+            dedup_key=f"overdue_prop_esc:{proposal.id}:{dedup_day}",
+            dedup_window_seconds=86400,
+            now=now,
+        )
+        sent_count += len(esc_notifs)
+
+    vt_qs = ExchangeRequest.objects.filter(
+        request_type=ExchangeRequest.RequestType.VACANT_TRANSFER,
+        status=ExchangeRequest.Status.PENDING_APPROVAL,
+        submitted_at__lte=cutoff,
+    ).select_related(
+        "institution",
+        "student",
+        "current_occupancy__bed__room__floor__block__hostel",
+        "preferred_bed__room__floor__block__hostel",
+    )
+    if institution is not None:
+        vt_qs = vt_qs.filter(institution=institution)
+
+    dedup_day = now.strftime("%Y-%m-%d")
+    for req in vt_qs:
+        authorities = get_request_authority_recipients(req)
+        notifs = dispatch_bulk_notifications(
+            recipients=authorities,
+            notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+            title="Pending Vacant Transfer Reminder",
+            message=(
+                f"Overdue action reminder: vacant-bed transfer request for {req.student.full_name} "
+                f"has been awaiting approval for over {overdue_hours} hours."
+            ),
+            exchange_request=req,
+            related_object_type="VacantTransfer",
+            related_object_id=str(req.id),
+            dedup_key=f"overdue_vt:{req.id}:{dedup_day}",
+            dedup_window_seconds=86400,
+            now=now,
+        )
+        sent_count += len(notifs)
+
+    return sent_count
+
+
 def reconcile_all_institutions_matching(now=None) -> list[int]:
     """
     Periodic sweep across all institutions:
@@ -3232,6 +3665,7 @@ def reconcile_all_institutions_matching(now=None) -> list[int]:
 
     expire_exchange_requests(now=now)
     expire_exchange_proposals(now=now)
+    notify_pending_and_overdue_approvals(now=now)
 
     institutions_to_run = set()
 

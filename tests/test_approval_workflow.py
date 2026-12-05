@@ -279,10 +279,11 @@ def test_assigned_warden_approves_same_hostel_proposal(institution, warden_user)
         target_id=str(prop.id),
     ).exists()
 
-    # Verify notification dispatched
+    # Verify notification dispatched (both awaiting-approval and official approval alerts)
     assert Notification.objects.filter(
         recipient__in=fix["users"],
         notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+        message__icontains="official authority approval",
     ).count() == 2
 
 
@@ -643,6 +644,7 @@ def test_rejection_releases_reservations_and_reverts_requests(institution, warde
     assert Notification.objects.filter(
         recipient__in=fix["users"],
         notification_type=Notification.NotificationType.APPROVAL_UPDATED,
+        message__icontains="rejected",
     ).count() == 2
 
 

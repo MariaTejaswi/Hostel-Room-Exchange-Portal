@@ -605,6 +605,44 @@ def set_student_account_status(
         ip_address=ip_address,
     )
 
+    from apps.exchange.models import Notification
+    from apps.exchange.notifications import (
+        dispatch_bulk_notifications,
+        get_hostel_warden_recipients,
+        get_institution_role_recipients,
+    )
+
+    active_hostel = get_student_authoritative_hostel(student)
+    staff_recipients = get_institution_role_recipients(
+        acting_user.institution,
+        ["System Administrator"],
+        exclude_user_ids={acting_user.id},
+    )
+    if not is_active and active_hostel is not None:
+        staff_recipients.extend(
+            get_hostel_warden_recipients(
+                acting_user.institution,
+                {active_hostel.id},
+                exclude_user_ids={acting_user.id},
+            )
+        )
+        staff_recipients.extend(
+            get_institution_role_recipients(
+                acting_user.institution,
+                ["Hostel Administrator"],
+                exclude_user_ids={acting_user.id},
+            )
+        )
+    dispatch_bulk_notifications(
+        recipients=staff_recipients,
+        notification_type=Notification.NotificationType.SYSTEM_ALERT,
+        title="Student Account Status Updated",
+        message=f"Student account {student.full_name} ({student.email}) was {'reactivated' if is_active else 'deactivated'} by {acting_user.full_name}.",
+        related_object_type="User",
+        related_object_id=str(student.id),
+        dedup_window_seconds=2,
+    )
+
     return student, warning_msg
 
 
@@ -797,6 +835,23 @@ def verify_student_eligibility(
             f"'{previous_eligibility}' -> '{new_eligibility}'. Reference/Reason: {reason}"
         ),
         ip_address=ip_address,
+    )
+
+    from apps.exchange.models import Notification
+    from apps.exchange.notifications import dispatch_notification
+
+    dispatch_notification(
+        recipient=student,
+        notification_type=Notification.NotificationType.ELIGIBILITY_ALERT,
+        title="Residential Eligibility Updated",
+        message=(
+            f"Your residential eligibility status has been updated to "
+            f"{student.get_residential_eligibility_display()} by {acting_user.full_name}."
+        ),
+        related_object_type="User",
+        related_object_id=str(student.id),
+        target_url=reverse("accounts:profile"),
+        dedup_window_seconds=2,
     )
 
     return student, record

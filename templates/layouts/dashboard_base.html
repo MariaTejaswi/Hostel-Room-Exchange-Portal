@@ -47,7 +47,7 @@
                 </button>
 
                 <!-- Universal Notification Bell Dropdown (Near Profile) -->
-                <div class="relative" id="notification-bell-container">
+                <div class="relative" id="notification-bell-container" data-notifications-api="{% url 'exchange:notifications_api' %}" data-mark-read-url="{% url 'exchange:notifications_mark_read' %}">
                     <button id="notification-bell-btn" type="button" class="relative p-2 rounded-xl text-[#73665E] hover:text-[#702C3B] hover:bg-[#FAF4EB] transition-colors focus:outline-none focus:ring-2 focus:ring-[#702C3B]/30 group" aria-expanded="false" aria-haspopup="true" aria-label="Notifications ({{ unread_notifications_count|default:0 }} unread)">
                         <!-- Bell SVG Icon -->
                         <svg class="w-5 h-5 transition-transform group-hover:scale-105" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
@@ -55,48 +55,52 @@
                         </svg>
 
                         <!-- Unread Count Badge -->
-                        {% if unread_notifications_count and unread_notifications_count > 0 %}
-                        <span class="absolute top-1 right-1 flex items-center justify-center min-w-[18px] h-[18px] px-1 text-[10px] font-extrabold text-white bg-[#702C3B] rounded-full ring-2 ring-white">
-                            {% if unread_notifications_count > 9 %}9+{% else %}{{ unread_notifications_count }}{% endif %}
+                        <span id="notification-bell-badge" class="{% if not unread_notifications_count or unread_notifications_count <= 0 %}hidden {% endif %}absolute top-1 right-1 flex items-center justify-center min-w-[18px] h-[18px] px-1 text-[10px] font-extrabold text-white bg-[#702C3B] rounded-full ring-2 ring-white">
+                            {% if unread_notifications_count > 9 %}9+{% else %}{{ unread_notifications_count|default:0 }}{% endif %}
                         </span>
-                        {% endif %}
                     </button>
 
                     <!-- Notifications Dropdown Popover -->
                     <div id="notification-dropdown" class="hidden absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-xl border border-[#E8DED4] py-0 z-30 overflow-hidden">
                         <!-- Popover Header -->
                         <div class="px-4 py-3 border-b border-[#E8DED4] bg-[#FAF4EB] flex items-center justify-between">
-                            <div class="flex items-center gap-2">
+                            <div id="notification-header-counts" class="flex items-center gap-2">
                                 <h3 class="text-xs font-bold text-[#35251F] uppercase tracking-wider">Notifications</h3>
                                 {% if unread_notifications_count and unread_notifications_count > 0 %}
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#702C3B] text-white">
+                                <span id="notification-unread-pill" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#702C3B] text-white">
                                     {{ unread_notifications_count }} new
                                 </span>
                                 {% endif %}
                             </div>
-                            {% if unread_notifications_count and unread_notifications_count > 0 %}
-                            <form method="post" action="{% url 'exchange:notifications_mark_read' %}" class="inline">
+                            <form id="notification-mark-all-form" method="post" action="{% url 'exchange:notifications_mark_read' %}" class="{% if not unread_notifications_count or unread_notifications_count <= 0 %}hidden {% endif %}inline">
                                 {% csrf_token %}
                                 <input type="hidden" name="next" value="{{ request.path }}">
-                                <button type="submit" class="text-[11px] font-semibold text-[#702C3B] hover:underline cursor-pointer bg-transparent border-0 p-0">
+                                <button id="notification-mark-all-btn" type="submit" class="text-[11px] font-semibold text-[#702C3B] hover:underline cursor-pointer bg-transparent border-0 p-0">
                                     Mark all read
                                 </button>
                             </form>
-                            {% endif %}
+                        </div>
+
+                        <!-- Loading & Error States -->
+                        <div id="notification-loading-state" class="hidden px-4 py-3 text-center text-[11px] text-[#8A7B72] bg-[#FAF4EB]/40 border-b border-[#E8DED4]">
+                            Refreshing notifications...
+                        </div>
+                        <div id="notification-error-state" class="hidden px-4 py-2.5 text-center text-[11px] text-rose-700 bg-rose-50 border-b border-rose-200">
+                            Unable to refresh notifications right now.
                         </div>
 
                         <!-- Recent Notifications List -->
-                        <div class="max-h-80 overflow-y-auto divide-y divide-[#E8DED4]/60">
+                        <div id="notification-dropdown-list" class="max-h-80 overflow-y-auto divide-y divide-[#E8DED4]/60">
                             {% if recent_notifications %}
                                 {% for notif in recent_notifications %}
-                                <div class="p-3.5 hover:bg-[#FAF4EB]/50 transition-colors flex items-start gap-3 {% if not notif.read_at %}bg-[#FAF4EB]/30{% endif %}">
-                                    <div class="w-8 h-8 rounded-lg bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4] flex items-center justify-center shrink-0 text-xs font-bold mt-0.5">
-                                        🔔
+                                <a href="{% url 'exchange:notification_open' pk=notif.id %}" data-notif-id="{{ notif.id }}" class="notification-dropdown-item block p-3.5 hover:bg-[#FAF4EB]/60 transition-colors flex items-start gap-3 {% if not notif.read_at %}bg-[#FAF4EB]/35{% endif %} text-left no-underline">
+                                    <div class="w-8 h-8 rounded-lg {% if not notif.read_at %}bg-[#702C3B] text-white{% else %}bg-[#FAF4EB] text-[#702C3B] border border-[#E8DED4]{% endif %} flex items-center justify-center shrink-0 text-xs font-bold mt-0.5">
+                                        {% if notif.notification_type == 'transfer_completed' %}✓{% elif notif.notification_type == 'acceptance_required' or notif.notification_type == 'proposal_created' %}⇄{% elif notif.notification_type == 'approval_updated' %}🛡️{% else %}🔔{% endif %}
                                     </div>
                                     <div class="min-w-0 flex-1">
                                         <div class="flex items-center justify-between gap-1">
                                             <span class="text-[11px] font-bold text-[#35251F] truncate block">
-                                                {{ notif.get_notification_type_display }}
+                                                {{ notif.display_title }}
                                             </span>
                                             {% if not notif.read_at %}
                                             <span class="w-2 h-2 rounded-full bg-[#702C3B] shrink-0" title="Unread"></span>
@@ -107,12 +111,12 @@
                                         </p>
                                         <span class="text-[10px] text-[#8A7B72] mt-1 block">
                                             {{ notif.created_at|date:"M d, H:i" }}
-                                            {% if notif.target_url %}
-                                            &bull; <a href="{{ notif.target_url }}" class="font-bold text-[#702C3B] hover:underline">Audit detail &rarr;</a>
+                                            {% if notif.resolved_target_url %}
+                                            &bull; <span class="font-bold text-[#702C3B]">Open &rarr;</span>
                                             {% endif %}
                                         </span>
                                     </div>
-                                </div>
+                                </a>
                                 {% endfor %}
                             {% else %}
                                 <div class="py-8 px-4 text-center">

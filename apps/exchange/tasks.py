@@ -5,6 +5,7 @@ from django.utils import timezone
 from .services import (
     expire_exchange_proposals,
     expire_exchange_requests,
+    notify_pending_and_overdue_approvals,
     reconcile_all_institutions_matching,
     run_institution_matching,
 )
@@ -68,4 +69,14 @@ def reconcile_all_institutions_matching_task():
         "status": "success",
         "reconciled_institutions_count": len(scheduled),
         "institution_ids": [str(i) for i in scheduled],
+    }
+
+
+@shared_task(name="apps.exchange.tasks.notify_overdue_approvals_task")
+def notify_overdue_approvals_task():
+    """Periodic Celery task to remind/escalate overdue pending approval requests."""
+    count = notify_pending_and_overdue_approvals(now=timezone.now())
+    return {
+        "status": "success",
+        "notifications_dispatched": count,
     }

@@ -44,9 +44,14 @@
             <svg width="16" height="16" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
             <span>Transfer Orders</span>
         </a>
-        <a href="{% url 'exchange:notifications' %}" class="sidebar-nav-item flex items-center gap-3 {% if active_nav == 'notifications' %}active{% endif %}" {% if active_nav == 'notifications' %}aria-current="page"{% endif %}>
-            <svg width="16" height="16" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.5-2.5V10a6.5 6.5 0 10-13 0v4.5L4 17h5m6 0a3 3 0 01-6 0"/></svg>
-            <span>Notifications</span>
+        <a href="{% url 'exchange:notifications' %}" class="sidebar-nav-item flex items-center justify-between {% if active_nav == 'notifications' %}active{% endif %}" {% if active_nav == 'notifications' %}aria-current="page"{% endif %}>
+            <div class="flex items-center gap-3 min-w-0">
+                <svg width="16" height="16" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.5-2.5V10a6.5 6.5 0 10-13 0v4.5L4 17h5m6 0a3 3 0 01-6 0"/></svg>
+                <span class="truncate">Notifications</span>
+            </div>
+            <span data-notification-sidebar-badge class="{% if not unread_notifications_count or unread_notifications_count <= 0 %}hidden {% endif %}text-[10px] font-bold bg-[#F5EBDD] text-[#702C3B] px-1.5 py-0.5 rounded-full flex-shrink-0">
+                {% if unread_notifications_count > 99 %}99+{% else %}{{ unread_notifications_count|default:0 }}{% endif %}
+            </span>
         </a>
         <a href="{% url 'accounts:profile' %}" class="sidebar-nav-item flex items-center gap-3 {% if active_nav == 'profile' %}active{% endif %}" {% if active_nav == 'profile' %}aria-current="page"{% endif %}>
             <svg width="16" height="16" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0M4 21a8 8 0 0116 0"/></svg>
